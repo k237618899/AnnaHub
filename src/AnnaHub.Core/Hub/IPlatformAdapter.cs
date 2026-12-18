@@ -66,5 +66,8 @@ namespace AnnaHub.Core.Hub
         Task<bool> RecallMessageAsync(string chatId, string messageId, CancellationToken ct = default);
 
         Task SyncDirectoryAsync(CancellationToken ct = default);
+
+        Task<IReadOnlyList<string>> FetchCustomStickersAsync(int count = 48, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
     }
 }

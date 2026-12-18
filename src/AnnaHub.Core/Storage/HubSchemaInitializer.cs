@@ -62,8 +62,13 @@ namespace AnnaHub.Core.Storage
                 display_name TEXT NOT NULL DEFAULT '',
                 remark TEXT NOT NULL DEFAULT '',
                 avatar_url TEXT NOT NULL DEFAULT '',
+                category_name TEXT NOT NULL DEFAULT '',
+                category_order INT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
             );
+
+            ALTER TABLE hub_contacts ADD COLUMN IF NOT EXISTS category_name TEXT NOT NULL DEFAULT '';
+            ALTER TABLE hub_contacts ADD COLUMN IF NOT EXISTS category_order INT NOT NULL DEFAULT 0;
 
             CREATE INDEX IF NOT EXISTS idx_hub_contacts_platform
                 ON hub_contacts (platform, display_name);

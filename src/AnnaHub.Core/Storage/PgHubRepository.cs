@@ -512,12 +512,14 @@ namespace AnnaHub.Core.Storage
 
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             const string sql = """
-                INSERT INTO hub_contacts (contact_key, platform, user_id, display_name, remark, avatar_url, updated_at_ms)
-                VALUES (@contact_key, @platform, @user_id, @display_name, @remark, @avatar_url, @updated_at_ms)
+                INSERT INTO hub_contacts (contact_key, platform, user_id, display_name, remark, avatar_url, category_name, category_order, updated_at_ms)
+                VALUES (@contact_key, @platform, @user_id, @display_name, @remark, @avatar_url, @category_name, @category_order, @updated_at_ms)
                 ON CONFLICT (contact_key) DO UPDATE SET
                     display_name = EXCLUDED.display_name,
                     remark = EXCLUDED.remark,
                     avatar_url = EXCLUDED.avatar_url,
+                    category_name = EXCLUDED.category_name,
+                    category_order = EXCLUDED.category_order,
                     updated_at_ms = EXCLUDED.updated_at_ms;
                 """;
 
@@ -533,6 +535,8 @@ namespace AnnaHub.Core.Storage
                 cmd.Parameters.AddWithValue("display_name", c.DisplayName ?? string.Empty);
                 cmd.Parameters.AddWithValue("remark", c.Remark ?? string.Empty);
                 cmd.Parameters.AddWithValue("avatar_url", c.AvatarUrl ?? string.Empty);
+                cmd.Parameters.AddWithValue("category_name", c.CategoryName ?? string.Empty);
+                cmd.Parameters.AddWithValue("category_order", c.CategoryOrder);
                 cmd.Parameters.AddWithValue("updated_at_ms", nowMs);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
@@ -546,8 +550,8 @@ namespace AnnaHub.Core.Storage
                                   !string.Equals(platform, HubPlatforms.All, StringComparison.OrdinalIgnoreCase);
 
             string sql = filterPlatform
-                ? "SELECT platform, user_id, display_name, remark, avatar_url FROM hub_contacts WHERE platform = @platform ORDER BY display_name, user_id;"
-                : "SELECT platform, user_id, display_name, remark, avatar_url FROM hub_contacts ORDER BY platform, display_name, user_id;";
+                ? "SELECT platform, user_id, display_name, remark, avatar_url, category_name, category_order FROM hub_contacts WHERE platform = @platform ORDER BY category_order, category_name, display_name, user_id;"
+                : "SELECT platform, user_id, display_name, remark, avatar_url, category_name, category_order FROM hub_contacts ORDER BY platform, category_order, category_name, display_name, user_id;";
 
             await using var cmd = _dataSource.CreateCommand(sql);
             if (filterPlatform)
@@ -565,7 +569,9 @@ namespace AnnaHub.Core.Storage
                     UserId = reader.GetString(1),
                     DisplayName = reader.GetString(2),
                     Remark = reader.GetString(3),
-                    AvatarUrl = reader.GetString(4)
+                    AvatarUrl = reader.GetString(4),
+                    CategoryName = reader.GetString(5),
+                    CategoryOrder = reader.GetInt32(6)
                 });
             }
 

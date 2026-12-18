@@ -136,6 +136,7 @@ namespace AnnaHub.Core.Hub
                     "messages.send" or "message.send" => await HandleMessagesSendAsync(id, req.Platform, p, ct).ConfigureAwait(false),
                     "messages.recall" or "message.recall" => await HandleMessagesRecallAsync(id, req.Platform, p, ct).ConfigureAwait(false),
                     "messages.search" or "message.search" => await HandleMessagesSearchAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "stickers.list" or "sticker.list" => await HandleStickersListAsync(id, req.Platform, p, ct).ConfigureAwait(false),
 
                     _ => ErrorResponse(id, $"Unknown action: {action}")
                 };
@@ -244,16 +245,24 @@ namespace AnnaHub.Core.Hub
             int limit = p.Value<int?>("limit") ?? 50;
 
             var page = await _repository.ListMessagesAsync(plat, chatId, cursor, limit, ct).ConfigureAwait(false);
-            if ((page.Items == null || page.Items.Count == 0) && _adapters.TryGetValue(plat, out var adapter))
+            bool needRemote = page.Items == null || page.Items.Count < limit;
+            if (needRemote && _adapters.TryGetValue(plat, out var adapter))
             {
-                var remote = await adapter.FetchHistoryAsync(chatId, cursor, limit, ct).ConfigureAwait(false);
-                if (remote.Items != null)
+                try
                 {
-                    foreach (var msg in remote.Items)
+                    var remote = await adapter.FetchHistoryAsync(chatId, cursor, limit, ct).ConfigureAwait(false);
+                    if (remote.Items != null && remote.Items.Count > 0)
                     {
-                        await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                        foreach (var msg in remote.Items)
+                        {
+                            await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                        }
+                        page = remote;
                     }
-                    page = remote;
+                }
+                catch
+                {
+                    // Return cached page if remote history fails
                 }
             }
 
@@ -324,6 +333,19 @@ namespace AnnaHub.Core.Hub
 
             var page = await _repository.SearchMessagesAsync(plat, chatId, query, cursor, limit, ct).ConfigureAwait(false);
             return OkResponse(id, JToken.FromObject(page));
+        }
+
+        private async Task<HubResponse> HandleStickersListAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            int count = p.Value<int?>("count") ?? 48;
+            if (!_adapters.TryGetValue(plat, out var adapter))
+            {
+                return OkResponse(id, new JArray());
+            }
+
+            var stickers = await adapter.FetchCustomStickersAsync(count, ct).ConfigureAwait(false);
+            return OkResponse(id, JArray.FromObject(stickers ?? Array.Empty<string>()));
         }
 
         private void OnAdapterEventReceived(object? sender, HubAdapterEvent e)

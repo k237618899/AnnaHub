@@ -225,6 +225,12 @@ namespace AnnaHub.Contracts
 
         [JsonProperty("avatar_url")]
         public string AvatarUrl { get; set; }
+
+        [JsonProperty("category_name")]
+        public string CategoryName { get; set; }
+
+        [JsonProperty("category_order")]
+        public int CategoryOrder { get; set; }
     }
 
     public sealed class HubGroupDto

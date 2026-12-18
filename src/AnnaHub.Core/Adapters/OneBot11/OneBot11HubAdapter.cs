@@ -135,18 +135,36 @@ namespace AnnaHub.Core.Adapters.OneBot11
             var (isGroup, nativeId) = ParseChatId(chatId);
             var obSegments = new JArray();
 
-            if (!string.IsNullOrEmpty(replyToMessageId))
+            bool replyAdded = false;
+            string? effectiveReplyId = replyToMessageId;
+            if (!string.IsNullOrEmpty(effectiveReplyId))
             {
                 obSegments.Add(new JObject
                 {
                     ["type"] = "reply",
-                    ["data"] = new JObject { ["id"] = StripPrefix(replyToMessageId) }
+                    ["data"] = new JObject { ["id"] = StripPrefix(effectiveReplyId) }
                 });
+                replyAdded = true;
             }
 
             foreach (var seg in segments)
             {
-                if (seg.Type == "text")
+                if (seg == null) continue;
+                string segType = (seg.Type ?? string.Empty).ToLowerInvariant();
+                if (segType == "reply")
+                {
+                    if (!replyAdded && !string.IsNullOrEmpty(seg.TargetId))
+                    {
+                        effectiveReplyId = seg.TargetId;
+                        obSegments.Add(new JObject
+                        {
+                            ["type"] = "reply",
+                            ["data"] = new JObject { ["id"] = StripPrefix(seg.TargetId) }
+                        });
+                        replyAdded = true;
+                    }
+                }
+                else if (segType == "text")
                 {
                     obSegments.Add(new JObject
                     {
@@ -154,9 +172,43 @@ namespace AnnaHub.Core.Adapters.OneBot11
                         ["data"] = new JObject { ["text"] = seg.Text ?? string.Empty }
                     });
                 }
-                else if (seg.Type == "image" || seg.Type == "video" || seg.Type == "file" || seg.Type == "audio")
+                else if (segType == "at" || segType == "mention")
                 {
-                    string obType = seg.Type == "audio" ? "record" : seg.Type;
+                    string qqVal = string.Equals(seg.TargetId, "all", StringComparison.OrdinalIgnoreCase)
+                        ? "all"
+                        : StripPrefix(seg.TargetId ?? string.Empty);
+                    if (!string.IsNullOrEmpty(qqVal))
+                    {
+                        obSegments.Add(new JObject
+                        {
+                            ["type"] = "at",
+                            ["data"] = new JObject { ["qq"] = qqVal }
+                        });
+                    }
+                }
+                else if (segType == "face")
+                {
+                    string faceId = !string.IsNullOrEmpty(seg.TargetId) ? seg.TargetId : (seg.Text ?? string.Empty);
+                    if (!string.IsNullOrEmpty(faceId))
+                    {
+                        obSegments.Add(new JObject
+                        {
+                            ["type"] = "face",
+                            ["data"] = new JObject { ["id"] = faceId }
+                        });
+                    }
+                }
+                else if (segType == "forward" && !string.IsNullOrEmpty(seg.TargetId))
+                {
+                    obSegments.Add(new JObject
+                    {
+                        ["type"] = "forward",
+                        ["data"] = new JObject { ["id"] = seg.TargetId }
+                    });
+                }
+                else if (segType == "image" || segType == "video" || segType == "file" || segType == "audio")
+                {
+                    string obType = segType == "audio" ? "record" : segType;
                     obSegments.Add(new JObject
                     {
                         ["type"] = obType,
@@ -183,7 +235,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 SenderId = SelfId ?? "qq:self",
                 SenderName = SelfDisplayName ?? "Me",
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                ReplyToMessageId = replyToMessageId,
+                ReplyToMessageId = effectiveReplyId,
                 IsOutgoing = true,
                 Segments = new List<HubSegmentDto>(segments)
             };
@@ -198,30 +250,86 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 [isGroup ? "group_id" : "user_id"] = long.TryParse(nativeId, out long numId) ? numId : nativeId,
                 ["count"] = limit
             };
+
             if (!string.IsNullOrEmpty(cursor))
             {
-                args["message_seq"] = StripPrefix(cursor);
+                string rawCursor = cursor.Trim();
+                bool isExplicitId = false;
+                if (rawCursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase))
+                {
+                    isExplicitId = true;
+                    rawCursor = rawCursor.Substring(3);
+                }
+                else if (rawCursor.StartsWith("seq:", StringComparison.OrdinalIgnoreCase))
+                {
+                    rawCursor = rawCursor.Substring(4);
+                }
+                else if (PgHubRepository.TryDecodeMsgCursor(rawCursor, out _, out string decodedMsgId))
+                {
+                    isExplicitId = true;
+                    rawCursor = decodedMsgId;
+                }
+
+                string cleanCursor = StripPrefix(rawCursor);
+                if (!string.IsNullOrEmpty(cleanCursor))
+                {
+                    if (long.TryParse(cleanCursor, out long parsedVal) && parsedVal != 0)
+                    {
+                        if (isExplicitId)
+                        {
+                            args["message_id"] = parsedVal;
+                        }
+                        else
+                        {
+                            args["message_seq"] = parsedVal;
+                        }
+                    }
+                    else
+                    {
+                        args[isExplicitId ? "message_id" : "message_seq"] = cleanCursor;
+                    }
+                }
             }
 
             var resp = await CallApiAsync(action, args, ct).ConfigureAwait(false);
             var list = new List<HubMessageDto>();
+            long earliestTime = long.MaxValue;
+            string? earliestSeqCursor = null;
+            string? earliestIdCursor = null;
+
             var messages = resp["data"]?["messages"] as JArray;
             if (messages != null)
             {
                 foreach (var item in messages)
                 {
-                    if (item is JObject obj)
+                    if (item is not JObject obj) continue;
+                    var mapped = MapOneBotMessage(obj, chatId);
+                    list.Add(mapped);
+
+                    long ts = mapped.Timestamp > 0 ? mapped.Timestamp : long.MaxValue;
+                    if (ts < earliestTime || (ts == earliestTime && earliestIdCursor == null))
                     {
-                        list.Add(MapOneBotMessage(obj, chatId));
+                        earliestTime = ts;
+                        long? msgSeq = obj.Value<long?>("message_seq") ?? obj.Value<long?>("real_seq");
+                        if (msgSeq.HasValue && msgSeq.Value != 0)
+                        {
+                            earliestSeqCursor = $"seq:{msgSeq.Value}";
+                        }
+                        else
+                        {
+                            earliestSeqCursor = null;
+                        }
+                        earliestIdCursor = !string.IsNullOrEmpty(mapped.MessageId) ? $"id:{mapped.MessageId}" : null;
                     }
                 }
             }
 
+            string? nextCursor = earliestSeqCursor ?? earliestIdCursor;
             return new HubPageResult<HubMessageDto>
             {
                 Items = list,
-                HasMore = list.Count >= limit,
-                NextCursor = list.Count > 0 ? list[0].MessageId : null
+                HasMore = list.Count >= Math.Max(1, limit - 1) && !string.IsNullOrEmpty(nextCursor),
+                NextCursor = nextCursor
             };
         }
 
@@ -256,6 +364,33 @@ namespace AnnaHub.Core.Adapters.OneBot11
             return resp.Value<string>("status") == "ok" || resp.Value<int?>("retcode") == 0;
         }
 
+        public async Task<IReadOnlyList<string>> FetchCustomStickersAsync(int count = 48, CancellationToken ct = default)
+        {
+            var list = new List<string>();
+            try
+            {
+                var resp = await CallApiAsync("fetch_custom_face", new JObject { ["count"] = count }, ct).ConfigureAwait(false);
+                if (resp["data"] is JArray arr)
+                {
+                    foreach (var token in arr)
+                    {
+                        if (token == null) continue;
+                        string? url = token.Type == JTokenType.Object ? token["url"]?.ToString() : token.ToString();
+                        if (!string.IsNullOrEmpty(url))
+                        {
+                            list.Add(url);
+                            if (count > 0 && list.Count >= count) break;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore if fetch_custom_face is not supported by the OneBot11 backend
+            }
+            return list;
+        }
+
         public async Task SyncDirectoryAsync(CancellationToken ct = default)
         {
             var contactNames = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -263,30 +398,83 @@ namespace AnnaHub.Core.Adapters.OneBot11
 
             try
             {
-                var friendsResp = await CallApiAsync("get_friend_list", new JObject(), ct).ConfigureAwait(false);
-                if (friendsResp["data"] is JArray friends)
+                var contacts = new List<HubContactDto>();
+                bool loadedCategories = false;
+                try
                 {
-                    var contacts = new List<HubContactDto>();
-                    foreach (var f in friends)
+                    var catResp = await CallApiAsync("get_friends_with_category", new JObject(), ct).ConfigureAwait(false);
+                    if (catResp["data"] is JArray categories && categories.Count > 0)
                     {
-                        long rawUid = f.Value<long>("user_id");
-                        if (rawUid == 0) continue;
-                        string uid = $"qq:{rawUid}";
-                        string nickname = f.Value<string>("nickname") ?? uid;
-                        string? remark = f.Value<string>("remark");
-                        string display = !string.IsNullOrWhiteSpace(remark) ? remark : nickname;
-                        contactNames[rawUid.ToString()] = display;
-                        _contactNames[rawUid.ToString()] = display;
-
-                        contacts.Add(new HubContactDto
+                        int catIdx = 0;
+                        foreach (var cat in categories)
                         {
-                            Platform = Platform,
-                            UserId = uid,
-                            DisplayName = nickname,
-                            Remark = remark,
-                            AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={rawUid}&s=100"
-                        });
+                            string catName = cat["categoryName"]?.ToString() ?? "Friends";
+                            int catOrder = cat["categorySortId"]?.Value<int?>() ?? cat["categoryId"]?.Value<int?>() ?? catIdx;
+                            catIdx++;
+                            if (cat["buddyList"] is not JArray buddies) continue;
+                            foreach (var f in buddies)
+                            {
+                                long rawUid = f.Value<long>("user_id");
+                                if (rawUid == 0) continue;
+                                string uid = $"qq:{rawUid}";
+                                string nickname = f.Value<string>("nickname") ?? uid;
+                                string? remark = f.Value<string>("remark");
+                                string display = !string.IsNullOrWhiteSpace(remark) ? remark : nickname;
+                                contactNames[rawUid.ToString()] = display;
+                                _contactNames[rawUid.ToString()] = display;
+
+                                contacts.Add(new HubContactDto
+                                {
+                                    Platform = Platform,
+                                    UserId = uid,
+                                    DisplayName = nickname,
+                                    Remark = remark,
+                                    CategoryName = catName,
+                                    CategoryOrder = catOrder,
+                                    AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={rawUid}&s=100"
+                                });
+                            }
+                        }
+                        loadedCategories = contacts.Count > 0;
                     }
+                }
+                catch
+                {
+                    // Fallback to get_friend_list below
+                }
+
+                if (!loadedCategories)
+                {
+                    var friendsResp = await CallApiAsync("get_friend_list", new JObject(), ct).ConfigureAwait(false);
+                    if (friendsResp["data"] is JArray friends)
+                    {
+                        foreach (var f in friends)
+                        {
+                            long rawUid = f.Value<long>("user_id");
+                            if (rawUid == 0) continue;
+                            string uid = $"qq:{rawUid}";
+                            string nickname = f.Value<string>("nickname") ?? uid;
+                            string? remark = f.Value<string>("remark");
+                            string display = !string.IsNullOrWhiteSpace(remark) ? remark : nickname;
+                            contactNames[rawUid.ToString()] = display;
+                            _contactNames[rawUid.ToString()] = display;
+
+                            contacts.Add(new HubContactDto
+                            {
+                                Platform = Platform,
+                                UserId = uid,
+                                DisplayName = nickname,
+                                Remark = remark,
+                                CategoryName = "Friends",
+                                CategoryOrder = 0,
+                                AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={rawUid}&s=100"
+                            });
+                        }
+                    }
+                }
+
+                if (contacts.Count > 0)
+                {
                     await _repository.UpsertContactsAsync(Platform, contacts, ct).ConfigureAwait(false);
                 }
             }
