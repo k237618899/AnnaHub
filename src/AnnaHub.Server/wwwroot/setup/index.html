@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AnnaHub Setup</title>
+  <style>
+    :root {
+      --bg: #0f0d17;
+      --surface: #181426;
+      --surface-2: #221c35;
+      --border: #332a4f;
+      --text: #f3effc;
+      --muted: #a69bc2;
+      --accent: #8b5cf6;
+      --accent-hover: #a78bfa;
+      --danger: #ef4444;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #231942 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 24px;
+    }
+    .container { max-width: 960px; margin: 0 auto; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 24px;
+    }
+    h1 { margin: 0; font-size: 1.5rem; letter-spacing: 0.02em; }
+    .badge {
+      font-size: 0.75rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+    input, select, textarea {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.9rem;
+      width: 100%;
+    }
+    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 84px; }
+    button {
+      background: var(--accent);
+      color: white;
+      border: none;
+      border-radius: 8px;
+      padding: 10px 16px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: var(--surface-2); border: 1px solid var(--border); }
+    button.danger { background: var(--danger); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+    }
+    .status-dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      margin-right: 6px;
+      background: var(--muted);
+    }
+    .status-Connected { background: var(--ok); }
+    .status-QrRequired, .status-Connecting { background: var(--warn); }
+    .status-Error { background: var(--danger); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .hidden { display: none; }
+    .qr-box {
+      background: #fff;
+      color: #111;
+      padding: 12px;
+      border-radius: 8px;
+      margin-top: 12px;
+      word-break: break-all;
+      font-family: monospace;
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>AnnaHub Admin Setup</h1>
+      <div class="row">
+        <span id="authBadge" class="badge">Checking...</span>
+        <button id="logoutBtn" class="secondary hidden" onclick="logout()">Logout</button>
+      </div>
+    </div>
+
+    <div id="loginView" class="card hidden">
+      <h2>Admin Sign In</h2>
+      <p class="muted">Sign in with your admin password or a registered Passkey.</p>
+      <div class="row" style="margin-bottom: 12px;">
+        <input id="passwordInput" type="password" placeholder="Admin password" style="max-width: 320px;" />
+        <button onclick="loginPassword()">Sign In</button>
+        <button id="passkeyLoginBtn" class="secondary" onclick="loginPasskey()">Sign In with Passkey</button>
+      </div>
+      <div id="loginMsg" class="muted"></div>
+    </div>
+
+    <div id="appView" class="hidden">
+      <div class="card">
+        <div class="header" style="margin-bottom: 12px;">
+          <h2 style="margin:0;">Passkeys</h2>
+          <button id="registerPasskeyBtn" onclick="registerPasskey()">Register Passkey</button>
+        </div>
+        <p id="passkeyHint" class="muted"></p>
+      </div>
+
+      <div class="card">
+        <h2 style="margin-top:0;">Add / Update Adapter</h2>
+        <div class="grid">
+          <div>
+            <label class="muted">Platform</label>
+            <select id="platformSelect">
+              <option value="qq">QQ (OneBot 11)</option>
+              <option value="teams">Microsoft Teams</option>
+              <option value="line">LINE (Sidecar)</option>
+              <option value="whatsapp">WhatsApp (Sidecar)</option>
+            </select>
+          </div>
+          <div>
+            <label class="muted">Enabled</label>
+            <select id="enabledSelect">
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top: 12px;">
+          <label class="muted">Config JSON</label>
+          <textarea id="configJson">{"wsUrl":"ws://127.0.0.1:3001","accessToken":""}</textarea>
+        </div>
+        <div class="row" style="margin-top: 12px;">
+          <button onclick="saveAdapter()">Save &amp; Start</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="header" style="margin-bottom: 12px;">
+          <h2 style="margin:0;">Configured Adapters</h2>
+          <button class="secondary" onclick="loadAdapters()">Refresh</button>
+        </div>
+        <div id="adaptersList" class="grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const api = async (path, opts = {}) => {
+      const res = await fetch('/setup/api' + path, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts
+      });
+      if (!res.ok) {
+        const text = await res.text();
+        throw new Error(text || ('HTTP ' + res.status));
+      }
+      return res.json();
+    };
+
+    const b64uToBuf = (b64u) => {
+      const pad = '='.repeat((4 - (b64u.length % 4)) % 4);
+      const b64 = (b64u + pad).replace(/-/g, '+').replace(/_/g, '/');
+      const raw = atob(b64);
+      return Uint8Array.from(raw, c => c.charCodeAt(0)).buffer;
+    };
+
+    const bufToB64u = (buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = '';
+      bytes.forEach(b => bin += String.fromCharCode(b));
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    };
+
+    function checkWebAuthnSupport() {
+      const ok = window.isSecureContext && !!window.PublicKeyCredential;
+      document.getElementById('passkeyLoginBtn').disabled = !ok;
+      const regBtn = document.getElementById('registerPasskeyBtn');
+      if (regBtn) regBtn.disabled = !ok;
+      const hint = document.getElementById('passkeyHint');
+      if (hint) {
+        hint.textContent = ok
+          ? 'WebAuthn is available in this secure context.'
+          : 'Passkeys require HTTPS or localhost (secure context).';
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const s = await api('/status');
+        document.getElementById('authBadge').textContent = s.authenticated ? 'Authenticated' : 'Locked';
+        document.getElementById('logoutBtn').classList.toggle('hidden', !s.authenticated);
+        document.getElementById('loginView').classList.toggle('hidden', s.authenticated);
+        document.getElementById('appView').classList.toggle('hidden', !s.authenticated);
+        if (s.authenticated) {
+          await loadAdapters();
+        }
+      } catch (e) {
+        document.getElementById('authBadge').textContent = 'Access Denied (LAN only)';
+      }
+    }
+
+    async function loginPassword() {
+      const password = document.getElementById('passwordInput').value;
+      const msg = document.getElementById('loginMsg');
+      msg.textContent = '';
+      try {
+        await api('/login', { method: 'POST', body: JSON.stringify({ password }) });
+        await refreshStatus();
+      } catch (e) {
+        msg.textContent = 'Login failed: ' + e.message;
+      }
+    }
+
+    async function logout() {
+      await api('/logout', { method: 'POST' });
+      await refreshStatus();
+    }
+
+    async function registerPasskey() {
+      const { challengeId, options } = await api('/passkey/register-options', { method: 'POST' });
+      options.challenge = b64uToBuf(options.challenge);
+      options.user.id = b64uToBuf(options.user.id);
+      if (options.excludeCredentials) {
+        options.excludeCredentials = options.excludeCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
+      }
+      const cred = await navigator.credentials.create({ publicKey: options });
+      const attestation = {
+        id: cred.id,
+        rawId: bufToB64u(cred.rawId),
+        type: cred.type,
+        response: {
+          attestationObject: bufToB64u(cred.response.attestationObject),
+          clientDataJSON: bufToB64u(cred.response.clientDataJSON)
+        }
+      };
+      await api('/passkey/register', {
+        method: 'POST',
+        body: JSON.stringify({ challengeId, attestation, deviceName: navigator.platform || 'Browser' })
+      });
+      alert('Passkey registered!');
+    }
+
+    async function loginPasskey() {
+      const { challengeId, options } = await api('/passkey/login-options', { method: 'POST' });
+      options.challenge = b64uToBuf(options.challenge);
+      if (options.allowCredentials) {
+        options.allowCredentials = options.allowCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
+      }
+      const cred = await navigator.credentials.get({ publicKey: options });
+      const assertion = {
+        id: cred.id,
+        rawId: bufToB64u(cred.rawId),
+        type: cred.type,
+        response: {
+          authenticatorData: bufToB64u(cred.response.authenticatorData),
+          clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+          signature: bufToB64u(cred.response.signature),
+          userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null
+        }
+      };
+      await api('/passkey/login', {
+        method: 'POST',
+        body: JSON.stringify({ challengeId, assertion })
+      });
+      await refreshStatus();
+    }
+
+    async function saveAdapter() {
+      const platform = document.getElementById('platformSelect').value;
+      const enabled = document.getElementById('enabledSelect').value === 'true';
+      const config = JSON.parse(document.getElementById('configJson').value || '{}');
+      await api('/adapters/' + encodeURIComponent(platform), {
+        method: 'PUT',
+        body: JSON.stringify({ enabled, config })
+      });
+      await loadAdapters();
+    }
+
+    async function reconnectAdapter(platform) {
+      await api('/adapters/' + encodeURIComponent(platform) + '/reconnect', { method: 'POST' });
+      await loadAdapters();
+    }
+
+    async function deleteAdapter(platform) {
+      await api('/adapters/' + encodeURIComponent(platform), { method: 'DELETE' });
+      await loadAdapters();
+    }
+
+    async function showQr(platform) {
+      const data = await api('/qr/' + encodeURIComponent(platform));
+      const el = document.getElementById('qr-' + platform);
+      if (el) {
+        el.classList.remove('hidden');
+        el.textContent = data.qrCodeData ? ('QR: ' + data.qrCodeData) : ('Status: ' + data.status + ' (no QR)');
+      }
+    }
+
+    async function loadAdapters() {
+      const { adapters } = await api('/adapters');
+      const container = document.getElementById('adaptersList');
+      container.innerHTML = '';
+      if (!adapters.length) {
+        container.innerHTML = '<p class="muted">No adapters configured yet.</p>';
+        return;
+      }
+      adapters.forEach(a => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.style.marginBottom = '0';
+        card.innerHTML = `
+          <div class="row" style="justify-content:space-between;">
+            <strong>${a.platform.toUpperCase()}</strong>
+            <span class="badge"><span class="status-dot status-${a.status}"></span>${a.status}</span>
+          </div>
+          <p class="muted">${a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled' : 'Disabled')}</p>
+          <div class="row">
+            <button class="secondary" onclick="reconnectAdapter('${a.platform}')">Reconnect</button>
+            <button class="secondary" onclick="showQr('${a.platform}')">QR</button>
+            <button class="danger" onclick="deleteAdapter('${a.platform}')">Delete</button>
+          </div>
+          <div id="qr-${a.platform}" class="qr-box hidden"></div>
+        `;
+        container.appendChild(card);
+      });
+    }
+
+    checkWebAuthnSupport();
+    refreshStatus();
+  </script>
+</body>
+</html>

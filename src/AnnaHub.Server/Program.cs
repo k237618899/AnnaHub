@@ -1,17 +1,31 @@
+using System;
 using System.IO;
 using AnnaHub.Core.Hub;
 using AnnaHub.Core.Media;
 using AnnaHub.Core.Storage;
 using AnnaHub.Server.Endpoints;
+using AnnaHub.Server.Security;
 using Microsoft.Extensions.Configuration;
 
 var builder = WebApplication.CreateBuilder(args);
 
 string? pgConn = builder.Configuration.GetConnectionString("Postgres")
     ?? Environment.GetEnvironmentVariable("ANNAHUB_PG_CONN")
+    ?? Environment.GetEnvironmentVariable("DATABASE_URL");
+
+string effectivePgConn = pgConn
     ?? "Host=localhost;Port=5432;Database=annahub;Username=annahub;Password=annahub";
 
-builder.Services.AddSingleton<IHubRepository>(_ => new PgHubRepository(pgConn));
+string secretKey = builder.Configuration["Hub:SecretKey"]
+    ?? Environment.GetEnvironmentVariable("ANNAHUB_SECRET_KEY")
+    ?? "annahub-dev-secret-key-change-me";
+
+builder.Services.AddSingleton<IHubRepository>(_ => new PgHubRepository(effectivePgConn));
+builder.Services.AddSingleton(_ => new SecretBox(secretKey));
+builder.Services.AddSingleton(sp => new AdminAuthService(
+    sp.GetRequiredService<IHubRepository>(),
+    builder.Configuration["Hub:SessionSecret"],
+    builder.Configuration["Hub:AdminPassword"]));
 builder.Services.AddSingleton<HubRouterService>();
 builder.Services.AddSingleton<SidecarAdapterHost>();
 builder.Services.AddSingleton(_ => new MediaProxyService(
@@ -20,6 +34,36 @@ builder.Services.AddSingleton(_ => new MediaProxyService(
 
 var app = builder.Build();
 
+if (!string.IsNullOrWhiteSpace(pgConn))
+{
+    var repo = app.Services.GetRequiredService<IHubRepository>();
+    await repo.InitializeAsync();
+
+    var router = app.Services.GetRequiredService<HubRouterService>();
+    var secretBox = app.Services.GetRequiredService<SecretBox>();
+    var configs = await repo.GetAdapterConfigsAsync();
+    foreach (var cfg in configs)
+    {
+        if (!cfg.Enabled) continue;
+        try
+        {
+            string rawJson = secretBox.Decrypt(cfg.ConfigJsonEncrypted);
+            var adapter = AdminEndpoints.CreateBuiltInAdapter(cfg.Platform, rawJson);
+            if (adapter != null)
+            {
+                router.RegisterAdapter(adapter);
+                _ = adapter.StartAsync(app.Lifetime.ApplicationStopping);
+            }
+        }
+        catch (Exception ex)
+        {
+            app.Logger.LogWarning(ex, "Failed to start configured adapter {Platform}", cfg.Platform);
+        }
+    }
+}
+
+app.UseDefaultFiles();
+app.UseStaticFiles();
 app.UseWebSockets();
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
@@ -31,5 +75,7 @@ app.Map("/internal/adapter", (HttpContext ctx, SidecarAdapterHost host, IConfigu
     HubWebSocketMiddleware.HandleAdapterWebSocketAsync(ctx, host, cfg));
 
 app.MapMediaEndpoints();
+app.MapAdminEndpoints();
+app.MapFallbackToFile("/setup/{*path}", "setup/index.html");
 
 app.Run();

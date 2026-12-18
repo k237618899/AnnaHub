@@ -1,0 +1,326 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using AnnaHub.Core.Adapters.OneBot11;
+using AnnaHub.Core.Adapters.Teams;
+using AnnaHub.Core.Hub;
+using AnnaHub.Core.Storage;
+using AnnaHub.Server.Security;
+using Fido2NetLib;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Configuration;
+
+namespace AnnaHub.Server.Endpoints
+{
+    public static class AdminEndpoints
+    {
+        public sealed record LoginRequest(string Password);
+        public sealed record PasskeyRegisterRequest(string ChallengeId, AuthenticatorAttestationRawResponse Attestation, string? DeviceName);
+        public sealed record PasskeyLoginRequest(string ChallengeId, AuthenticatorAssertionRawResponse Assertion);
+        public sealed record AdapterUpsertRequest(bool Enabled, JsonElement Config);
+
+        public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder app)
+        {
+            var group = app.MapGroup("/setup/api");
+
+            group.AddEndpointFilter(async (context, next) =>
+            {
+                var cfg = context.HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+                bool allowLanOnly = cfg.GetValue("Hub:AllowLanOnly", true);
+                var trustedProxies = ParseTrustedProxies(cfg["Hub:TrustedProxies"]);
+
+                if (!AdminLanFilter.IsLanRequest(context.HttpContext, allowLanOnly, trustedProxies))
+                {
+                    return Results.StatusCode(StatusCodes.Status403Forbidden);
+                }
+
+                return await next(context).ConfigureAwait(false);
+            });
+
+            group.MapGet("/status", async (HttpContext ctx, AdminAuthService auth, IHubRepository repo, CancellationToken ct) =>
+            {
+                bool authenticated = auth.IsAuthenticated(ctx);
+                bool hasPassword = await auth.HasPasswordConfiguredAsync(ct).ConfigureAwait(false);
+                var passkeys = await repo.ListPasskeysAsync(ct).ConfigureAwait(false);
+                return Results.Ok(new
+                {
+                    authenticated,
+                    hasPassword,
+                    passkeyCount = passkeys.Count
+                });
+            });
+
+            group.MapPost("/login", async (HttpContext ctx, LoginRequest req, AdminAuthService auth, CancellationToken ct) =>
+            {
+                if (req == null || string.IsNullOrEmpty(req.Password))
+                {
+                    return Results.BadRequest(new { error = "Password is required." });
+                }
+
+                bool ok = await auth.VerifyOrBootstrapPasswordAsync(req.Password, ct).ConfigureAwait(false);
+                if (!ok)
+                {
+                    return Results.Unauthorized();
+                }
+
+                string token = auth.CreateSessionToken();
+                auth.SetSessionCookie(ctx, token);
+                return Results.Ok(new { ok = true });
+            });
+
+            group.MapPost("/logout", (HttpContext ctx, AdminAuthService auth) =>
+            {
+                auth.ClearSessionCookie(ctx);
+                return Results.Ok(new { ok = true });
+            });
+
+            group.MapPost("/passkey/register-options", async (HttpContext ctx, AdminAuthService auth, CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                var (challengeId, options) = await auth.CreateRegisterOptionsAsync(ctx, ct).ConfigureAwait(false);
+                return Results.Ok(new { challengeId, options });
+            });
+
+            group.MapPost("/passkey/register", async (HttpContext ctx, PasskeyRegisterRequest req, AdminAuthService auth, CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                if (req == null || string.IsNullOrWhiteSpace(req.ChallengeId) || req.Attestation == null)
+                {
+                    return Results.BadRequest(new { error = "Invalid passkey registration payload." });
+                }
+
+                var record = await auth.CompleteRegistrationAsync(ctx, req.ChallengeId, req.Attestation, req.DeviceName, ct).ConfigureAwait(false);
+                return Results.Ok(new { ok = true, credentialId = record.CredentialId, deviceName = record.DeviceName });
+            });
+
+            group.MapPost("/passkey/login-options", async (HttpContext ctx, AdminAuthService auth, CancellationToken ct) =>
+            {
+                var (challengeId, options) = await auth.CreateLoginOptionsAsync(ctx, ct).ConfigureAwait(false);
+                return Results.Ok(new { challengeId, options });
+            });
+
+            group.MapPost("/passkey/login", async (HttpContext ctx, PasskeyLoginRequest req, AdminAuthService auth, CancellationToken ct) =>
+            {
+                if (req == null || string.IsNullOrWhiteSpace(req.ChallengeId) || req.Assertion == null)
+                {
+                    return Results.BadRequest(new { error = "Invalid passkey login payload." });
+                }
+
+                bool ok = await auth.CompleteLoginAsync(ctx, req.ChallengeId, req.Assertion, ct).ConfigureAwait(false);
+                if (!ok)
+                {
+                    return Results.Unauthorized();
+                }
+
+                string token = auth.CreateSessionToken();
+                auth.SetSessionCookie(ctx, token);
+                return Results.Ok(new { ok = true });
+            });
+
+            group.MapGet("/adapters", async (HttpContext ctx, AdminAuthService auth, IHubRepository repo, HubRouterService router, CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                var configs = await repo.GetAdapterConfigsAsync(ct).ConfigureAwait(false);
+                var configMap = configs.ToDictionary(c => c.Platform, StringComparer.OrdinalIgnoreCase);
+                var liveAdapters = router.GetAdapters().ToDictionary(a => a.Platform, StringComparer.OrdinalIgnoreCase);
+
+                var platforms = configMap.Keys.Union(liveAdapters.Keys, StringComparer.OrdinalIgnoreCase).OrderBy(p => p);
+                var items = platforms.Select(p =>
+                {
+                    configMap.TryGetValue(p, out var cfg);
+                    liveAdapters.TryGetValue(p, out var adapter);
+                    return new
+                    {
+                        platform = p,
+                        enabled = cfg?.Enabled ?? false,
+                        status = adapter?.Status.ToString() ?? AdapterStatus.Disconnected.ToString(),
+                        selfId = adapter?.SelfId,
+                        selfDisplayName = adapter?.SelfDisplayName,
+                        hasQr = !string.IsNullOrEmpty(adapter?.QrCodeData),
+                        updatedAtMs = cfg?.UpdatedAtMs ?? 0
+                    };
+                });
+
+                return Results.Ok(new { adapters = items });
+            });
+
+            group.MapPut("/adapters/{platform}", async (
+                string platform,
+                AdapterUpsertRequest req,
+                HttpContext ctx,
+                AdminAuthService auth,
+                IHubRepository repo,
+                HubRouterService router,
+                SecretBox secretBox,
+                CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                string rawJson = req.Config.ValueKind == JsonValueKind.Undefined ? "{}" : req.Config.GetRawText();
+                string encrypted = secretBox.Encrypt(rawJson);
+
+                var record = new AdapterConfigRecord(
+                    normalizedPlatform,
+                    req.Enabled,
+                    encrypted,
+                    DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+
+                await repo.SaveAdapterConfigAsync(record, ct).ConfigureAwait(false);
+
+                var existing = router.GetAdapter(normalizedPlatform);
+                if (existing != null)
+                {
+                    await existing.StopAsync(ct).ConfigureAwait(false);
+                    router.UnregisterAdapter(normalizedPlatform);
+                }
+
+                if (req.Enabled)
+                {
+                    var adapter = CreateBuiltInAdapter(normalizedPlatform, rawJson);
+                    if (adapter != null)
+                    {
+                        router.RegisterAdapter(adapter);
+                        await adapter.StartAsync(ct).ConfigureAwait(false);
+                    }
+                }
+
+                return Results.Ok(new { ok = true, platform = normalizedPlatform, enabled = req.Enabled });
+            });
+
+            group.MapDelete("/adapters/{platform}", async (
+                string platform,
+                HttpContext ctx,
+                AdminAuthService auth,
+                IHubRepository repo,
+                HubRouterService router,
+                CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                var existing = router.GetAdapter(normalizedPlatform);
+                if (existing != null)
+                {
+                    await existing.StopAsync(ct).ConfigureAwait(false);
+                    router.UnregisterAdapter(normalizedPlatform);
+                }
+
+                bool deleted = await repo.DeleteAdapterConfigAsync(normalizedPlatform, ct).ConfigureAwait(false);
+                return Results.Ok(new { ok = true, deleted });
+            });
+
+            group.MapPost("/adapters/{platform}/reconnect", async (
+                string platform,
+                HttpContext ctx,
+                AdminAuthService auth,
+                HubRouterService router,
+                CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (adapter == null)
+                {
+                    return Results.NotFound(new { error = "Adapter not registered." });
+                }
+
+                await adapter.StopAsync(ct).ConfigureAwait(false);
+                await adapter.StartAsync(ct).ConfigureAwait(false);
+                return Results.Ok(new { ok = true, status = adapter.Status.ToString() });
+            });
+
+            group.MapGet("/qr/{platform}", (string platform, HttpContext ctx, AdminAuthService auth, HubRouterService router) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (adapter == null)
+                {
+                    return Results.NotFound(new { error = "Adapter not found." });
+                }
+
+                return Results.Ok(new
+                {
+                    platform = adapter.Platform,
+                    status = adapter.Status.ToString(),
+                    qrCodeData = adapter.QrCodeData
+                });
+            });
+
+            return app;
+        }
+
+        public static IPlatformAdapter? CreateBuiltInAdapter(string platform, string configJson)
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(configJson) ? "{}" : configJson);
+            var root = doc.RootElement;
+
+            switch (platform.Trim().ToLowerInvariant())
+            {
+                case "qq":
+                {
+                    string wsUrl = root.TryGetProperty("wsUrl", out var u) ? u.GetString() ?? "ws://127.0.0.1:3001" : "ws://127.0.0.1:3001";
+                    string? token = root.TryGetProperty("accessToken", out var t) ? t.GetString() : null;
+                    return new OneBot11HubAdapter(wsUrl, token);
+                }
+                case "teams":
+                {
+                    string clientId = root.TryGetProperty("clientId", out var c) ? c.GetString() ?? string.Empty : string.Empty;
+                    string tenantId = root.TryGetProperty("tenantId", out var tn) ? tn.GetString() ?? "common" : "common";
+                    return new TeamsHubAdapter(clientId, tenantId);
+                }
+                default:
+                    return null;
+            }
+        }
+
+        private static HashSet<IPAddress>? ParseTrustedProxies(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            var set = new HashSet<IPAddress>();
+            foreach (string part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (IPAddress.TryParse(part, out var ip))
+                {
+                    set.Add(ip);
+                }
+            }
+            return set.Count > 0 ? set : null;
+        }
+    }
+}

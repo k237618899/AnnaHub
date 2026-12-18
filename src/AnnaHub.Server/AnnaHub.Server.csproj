@@ -11,4 +11,8 @@
     <ProjectReference Include="..\AnnaHub.Contracts\AnnaHub.Contracts.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <PackageReference Include="Fido2.AspNet" Version="4.3.3" />
+  </ItemGroup>
+
 </Project>
