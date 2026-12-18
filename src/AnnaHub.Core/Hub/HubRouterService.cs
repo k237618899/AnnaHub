@@ -152,6 +152,11 @@ namespace AnnaHub.Core.Hub
             string? cursor = p.Value<string>("cursor");
             int limit = p.Value<int?>("limit") ?? 50;
             var page = await _repository.ListChatsAsync(plat, cursor, limit, ct).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(cursor) && (page.Items == null || page.Items.Count == 0))
+            {
+                await TrySyncAdaptersAsync(plat, ct).ConfigureAwait(false);
+                page = await _repository.ListChatsAsync(plat, cursor, limit, ct).ConfigureAwait(false);
+            }
             return OkResponse(id, JToken.FromObject(page));
         }
 
@@ -191,6 +196,11 @@ namespace AnnaHub.Core.Hub
         {
             string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
             var contacts = await _repository.ListContactsAsync(plat, ct).ConfigureAwait(false);
+            if (contacts.Count == 0)
+            {
+                await TrySyncAdaptersAsync(plat, ct).ConfigureAwait(false);
+                contacts = await _repository.ListContactsAsync(plat, ct).ConfigureAwait(false);
+            }
             return OkResponse(id, JArray.FromObject(contacts));
         }
 
@@ -198,7 +208,32 @@ namespace AnnaHub.Core.Hub
         {
             string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
             var groups = await _repository.ListGroupsAsync(plat, ct).ConfigureAwait(false);
+            if (groups.Count == 0)
+            {
+                await TrySyncAdaptersAsync(plat, ct).ConfigureAwait(false);
+                groups = await _repository.ListGroupsAsync(plat, ct).ConfigureAwait(false);
+            }
             return OkResponse(id, JArray.FromObject(groups));
+        }
+
+        private async Task TrySyncAdaptersAsync(string? platform, CancellationToken ct)
+        {
+            var targets = string.IsNullOrWhiteSpace(platform)
+                ? _adapters.Values.ToArray()
+                : (_adapters.TryGetValue(platform, out var a) ? new[] { a } : Array.Empty<IPlatformAdapter>());
+
+            foreach (var adapter in targets)
+            {
+                if (adapter.Status != AdapterStatus.Connected) continue;
+                try
+                {
+                    await adapter.SyncDirectoryAsync(ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Do not fail the RPC if one adapter fails to sync
+                }
+            }
         }
 
         private async Task<HubResponse> HandleMessagesHistoryAsync(string id, string? platform, JObject p, CancellationToken ct)

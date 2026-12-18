@@ -89,6 +89,19 @@ namespace AnnaHub.Core.Adapters.OneBot11
             }
 
             EmitStatus();
+
+            var syncToken = _cts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await SyncDirectoryAsync(syncToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort initial directory sync
+                }
+            }, syncToken);
         }
 
         public async Task StopAsync(CancellationToken ct = default)
@@ -243,40 +256,155 @@ namespace AnnaHub.Core.Adapters.OneBot11
 
         public async Task SyncDirectoryAsync(CancellationToken ct = default)
         {
-            var friendsResp = await CallApiAsync("get_friend_list", new JObject(), ct).ConfigureAwait(false);
-            if (friendsResp["data"] is JArray friends)
+            var contactNames = new Dictionary<string, string>(StringComparer.Ordinal);
+            var groupNames = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            try
             {
-                var contacts = new List<HubContactDto>();
-                foreach (var f in friends)
+                var friendsResp = await CallApiAsync("get_friend_list", new JObject(), ct).ConfigureAwait(false);
+                if (friendsResp["data"] is JArray friends)
                 {
-                    string uid = $"qq:{f.Value<long>("user_id")}";
-                    contacts.Add(new HubContactDto
+                    var contacts = new List<HubContactDto>();
+                    foreach (var f in friends)
                     {
-                        Platform = Platform,
-                        UserId = uid,
-                        DisplayName = f.Value<string>("nickname") ?? uid,
-                        Remark = f.Value<string>("remark")
-                    });
+                        long rawUid = f.Value<long>("user_id");
+                        if (rawUid == 0) continue;
+                        string uid = $"qq:{rawUid}";
+                        string nickname = f.Value<string>("nickname") ?? uid;
+                        string? remark = f.Value<string>("remark");
+                        string display = !string.IsNullOrWhiteSpace(remark) ? remark : nickname;
+                        contactNames[rawUid.ToString()] = display;
+
+                        contacts.Add(new HubContactDto
+                        {
+                            Platform = Platform,
+                            UserId = uid,
+                            DisplayName = nickname,
+                            Remark = remark,
+                            AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={rawUid}&s=100"
+                        });
+                    }
+                    await _repository.UpsertContactsAsync(Platform, contacts, ct).ConfigureAwait(false);
                 }
-                await _repository.UpsertContactsAsync(Platform, contacts, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Keep syncing groups / recent chats even if friend list fails
             }
 
-            var groupsResp = await CallApiAsync("get_group_list", new JObject(), ct).ConfigureAwait(false);
-            if (groupsResp["data"] is JArray groups)
+            try
             {
-                var groupDtos = new List<HubGroupDto>();
-                foreach (var g in groups)
+                var groupsResp = await CallApiAsync("get_group_list", new JObject(), ct).ConfigureAwait(false);
+                if (groupsResp["data"] is JArray groups)
                 {
-                    string gid = $"qq:group:{g.Value<long>("group_id")}";
-                    groupDtos.Add(new HubGroupDto
+                    var groupDtos = new List<HubGroupDto>();
+                    foreach (var g in groups)
+                    {
+                        long rawGid = g.Value<long>("group_id");
+                        if (rawGid == 0) continue;
+                        string gid = $"qq:group:{rawGid}";
+                        string name = g.Value<string>("group_name") ?? gid;
+                        groupNames[rawGid.ToString()] = name;
+
+                        groupDtos.Add(new HubGroupDto
+                        {
+                            Platform = Platform,
+                            GroupId = gid,
+                            Name = name,
+                            MemberCount = g.Value<int?>("member_count") ?? 0,
+                            AvatarUrl = $"https://p.qlogo.cn/gh/{rawGid}/{rawGid}/100"
+                        });
+                    }
+                    await _repository.UpsertGroupsAsync(Platform, groupDtos, ct).ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Keep syncing recent chats even if group list fails
+            }
+
+            int recentCount = 0;
+            try
+            {
+                var recentResp = await CallApiAsync("get_recent_contact", new JObject { ["count"] = 50 }, ct).ConfigureAwait(false);
+                if (recentResp["data"] is JArray recents)
+                {
+                    foreach (var r in recents)
+                    {
+                        string? peerUin = r["peerUin"]?.ToString() ?? r["peer_uin"]?.ToString();
+                        if (string.IsNullOrWhiteSpace(peerUin)) continue;
+
+                        int chatTypeNum = r.Value<int?>("chatType") ?? r.Value<int?>("chat_type") ?? 1;
+                        bool isGroup = chatTypeNum == 2;
+                        string chatId = isGroup ? $"qq:group:{peerUin}" : $"qq:private:{peerUin}";
+                        string? title = r["peerName"]?.ToString() ?? r["peer_name"]?.ToString();
+                        if (string.IsNullOrWhiteSpace(title))
+                        {
+                            title = isGroup
+                                ? (groupNames.TryGetValue(peerUin, out var gn) ? gn : peerUin)
+                                : (contactNames.TryGetValue(peerUin, out var cn) ? cn : peerUin);
+                        }
+
+                        long msgTime = r.Value<long?>("msgTime") ?? r.Value<long?>("msg_time") ?? 0;
+                        if (msgTime > 0 && msgTime < 100_000_000_000L)
+                        {
+                            msgTime *= 1000;
+                        }
+
+                        string preview = string.Empty;
+                        if (r["lastestMsg"] is JObject lastObj)
+                        {
+                            preview = lastObj["raw_message"]?.ToString() ?? string.Empty;
+                        }
+
+                        await _repository.UpsertChatAsync(new HubChatDto
+                        {
+                            Platform = Platform,
+                            ChatId = chatId,
+                            ChatType = isGroup ? "group" : "private",
+                            Title = title,
+                            AvatarUrl = isGroup
+                                ? $"https://p.qlogo.cn/gh/{peerUin}/{peerUin}/100"
+                                : $"https://q1.qlogo.cn/g?b=qq&nk={peerUin}&s=100",
+                            LastMessagePreview = preview,
+                            LastMessageTime = msgTime
+                        }, ct).ConfigureAwait(false);
+                        recentCount++;
+                    }
+                }
+            }
+            catch
+            {
+                // OneBot 11 implementation may not support get_recent_contact
+            }
+
+            if (recentCount == 0)
+            {
+                foreach (var kv in groupNames)
+                {
+                    await _repository.UpsertChatAsync(new HubChatDto
                     {
                         Platform = Platform,
-                        GroupId = gid,
-                        Name = g.Value<string>("group_name") ?? gid,
-                        MemberCount = g.Value<int?>("member_count") ?? 0
-                    });
+                        ChatId = $"qq:group:{kv.Key}",
+                        ChatType = "group",
+                        Title = kv.Value,
+                        AvatarUrl = $"https://p.qlogo.cn/gh/{kv.Key}/{kv.Key}/100",
+                        LastMessageTime = 0
+                    }, ct).ConfigureAwait(false);
                 }
-                await _repository.UpsertGroupsAsync(Platform, groupDtos, ct).ConfigureAwait(false);
+
+                foreach (var kv in contactNames)
+                {
+                    await _repository.UpsertChatAsync(new HubChatDto
+                    {
+                        Platform = Platform,
+                        ChatId = $"qq:private:{kv.Key}",
+                        ChatType = "private",
+                        Title = kv.Value,
+                        AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={kv.Key}&s=100",
+                        LastMessageTime = 0
+                    }, ct).ConfigureAwait(false);
+                }
             }
         }
 

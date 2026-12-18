@@ -85,6 +85,14 @@ namespace AnnaHub.Server.Endpoints
                     }
                 }
             }
+            catch (WebSocketException)
+            {
+                // Client disconnected abruptly without a close handshake.
+            }
+            catch (OperationCanceledException)
+            {
+                // Connection cancelled / aborted.
+            }
             finally
             {
                 router.UnregisterClient(clientId);
