@@ -1,0 +1,32 @@
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: annahub
+      POSTGRES_PASSWORD: annahub_dev_password
+      POSTGRES_DB: annahub
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U annahub -d annahub"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  annahub:
+    build:
+      context: .
+      dockerfile: src/AnnaHub.Server/Dockerfile
+    ports:
+      - "5100:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=annahub;Username=annahub;Password=annahub_dev_password"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
