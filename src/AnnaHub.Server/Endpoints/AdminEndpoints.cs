@@ -198,7 +198,7 @@ namespace AnnaHub.Server.Endpoints
 
                 if (req.Enabled)
                 {
-                    var adapter = CreateBuiltInAdapter(normalizedPlatform, rawJson);
+                    var adapter = CreateBuiltInAdapter(normalizedPlatform, rawJson, repo);
                     if (adapter != null)
                     {
                         router.RegisterAdapter(adapter);
@@ -281,7 +281,7 @@ namespace AnnaHub.Server.Endpoints
             return app;
         }
 
-        public static IPlatformAdapter? CreateBuiltInAdapter(string platform, string configJson)
+        public static IPlatformAdapter? CreateBuiltInAdapter(string platform, string configJson, IHubRepository repository)
         {
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(configJson) ? "{}" : configJson);
             var root = doc.RootElement;
@@ -292,13 +292,17 @@ namespace AnnaHub.Server.Endpoints
                 {
                     string wsUrl = root.TryGetProperty("wsUrl", out var u) ? u.GetString() ?? "ws://127.0.0.1:3001" : "ws://127.0.0.1:3001";
                     string? token = root.TryGetProperty("accessToken", out var t) ? t.GetString() : null;
-                    return new OneBot11HubAdapter(wsUrl, token);
+                    return new OneBot11HubAdapter(wsUrl, token, repository);
                 }
                 case "teams":
                 {
-                    string clientId = root.TryGetProperty("clientId", out var c) ? c.GetString() ?? string.Empty : string.Empty;
-                    string tenantId = root.TryGetProperty("tenantId", out var tn) ? tn.GetString() ?? "common" : "common";
-                    return new TeamsHubAdapter(clientId, tenantId);
+                    string remoteOrDir = root.TryGetProperty("rcloneRemote", out var r) && !string.IsNullOrWhiteSpace(r.GetString())
+                        ? r.GetString()!
+                        : (root.TryGetProperty("bridgeDir", out var d) ? d.GetString() ?? "/opt/teams-bridge/data" : "/opt/teams-bridge/data");
+                    bool useRclone = root.TryGetProperty("useRclone", out var ur)
+                        ? ur.GetBoolean()
+                        : remoteOrDir.Contains(':');
+                    return new TeamsHubAdapter(remoteOrDir, useRclone, repository);
                 }
                 default:
                     return null;

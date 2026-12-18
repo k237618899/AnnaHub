@@ -20,7 +20,8 @@ string secretKey = builder.Configuration["Hub:SecretKey"]
     ?? Environment.GetEnvironmentVariable("ANNAHUB_SECRET_KEY")
     ?? "annahub-dev-secret-key-change-me";
 
-builder.Services.AddSingleton<IHubRepository>(_ => new PgHubRepository(effectivePgConn));
+builder.Services.AddSingleton(_ => Npgsql.NpgsqlDataSource.Create(effectivePgConn));
+builder.Services.AddSingleton<IHubRepository>(sp => new PgHubRepository(sp.GetRequiredService<Npgsql.NpgsqlDataSource>()));
 builder.Services.AddSingleton(_ => new SecretBox(secretKey));
 builder.Services.AddSingleton(sp => new AdminAuthService(
     sp.GetRequiredService<IHubRepository>(),
@@ -48,7 +49,7 @@ if (!string.IsNullOrWhiteSpace(pgConn))
         try
         {
             string rawJson = secretBox.Decrypt(cfg.ConfigJsonEncrypted);
-            var adapter = AdminEndpoints.CreateBuiltInAdapter(cfg.Platform, rawJson);
+            var adapter = AdminEndpoints.CreateBuiltInAdapter(cfg.Platform, rawJson, repo);
             if (adapter != null)
             {
                 router.RegisterAdapter(adapter);
