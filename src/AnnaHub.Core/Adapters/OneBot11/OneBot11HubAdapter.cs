@@ -22,6 +22,8 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private readonly IHubRepository _repository;
         private readonly HttpClient _httpClient = new();
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JObject>> _pendingApi = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _contactNames = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _groupNames = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _sendLock = new(1, 1);
 
         private ClientWebSocket? _ws;
@@ -274,6 +276,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
                         string? remark = f.Value<string>("remark");
                         string display = !string.IsNullOrWhiteSpace(remark) ? remark : nickname;
                         contactNames[rawUid.ToString()] = display;
+                        _contactNames[rawUid.ToString()] = display;
 
                         contacts.Add(new HubContactDto
                         {
@@ -305,6 +308,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
                         string gid = $"qq:group:{rawGid}";
                         string name = g.Value<string>("group_name") ?? gid;
                         groupNames[rawGid.ToString()] = name;
+                        _groupNames[rawGid.ToString()] = name;
 
                         groupDtos.Add(new HubGroupDto
                         {
@@ -327,17 +331,23 @@ namespace AnnaHub.Core.Adapters.OneBot11
             try
             {
                 var recentResp = await CallApiAsync("get_recent_contact", new JObject { ["count"] = 50 }, ct).ConfigureAwait(false);
+                int? retcode = recentResp.Value<int?>("retcode");
+                string? status = recentResp.Value<string>("status");
                 if (recentResp["data"] is JArray recents)
                 {
                     foreach (var r in recents)
                     {
-                        string? peerUin = r["peerUin"]?.ToString() ?? r["peer_uin"]?.ToString();
+                        string? peerUin = r["peerUin"]?.ToString()
+                            ?? r["peer_uin"]?.ToString()
+                            ?? r["peer_id"]?.ToString();
                         if (string.IsNullOrWhiteSpace(peerUin)) continue;
 
                         int chatTypeNum = r.Value<int?>("chatType") ?? r.Value<int?>("chat_type") ?? 1;
                         bool isGroup = chatTypeNum == 2;
                         string chatId = isGroup ? $"qq:group:{peerUin}" : $"qq:private:{peerUin}";
-                        string? title = r["peerName"]?.ToString() ?? r["peer_name"]?.ToString();
+                        string? title = r["remark"]?.ToString()
+                            ?? r["peerName"]?.ToString()
+                            ?? r["peer_name"]?.ToString();
                         if (string.IsNullOrWhiteSpace(title))
                         {
                             title = isGroup
@@ -345,16 +355,39 @@ namespace AnnaHub.Core.Adapters.OneBot11
                                 : (contactNames.TryGetValue(peerUin, out var cn) ? cn : peerUin);
                         }
 
+                        var lastObj = r["lastestMsg"] as JObject ?? r["last_message"] as JObject;
                         long msgTime = r.Value<long?>("msgTime") ?? r.Value<long?>("msg_time") ?? 0;
+                        if (lastObj != null && lastObj["time"] != null)
+                        {
+                            msgTime = lastObj.Value<long?>("time") ?? msgTime;
+                        }
                         if (msgTime > 0 && msgTime < 100_000_000_000L)
                         {
                             msgTime *= 1000;
                         }
 
                         string preview = string.Empty;
-                        if (r["lastestMsg"] is JObject lastObj)
+                        string lastMsgId = r["msgId"]?.ToString() ?? string.Empty;
+                        if (lastObj != null)
                         {
-                            preview = lastObj["raw_message"]?.ToString() ?? string.Empty;
+                            if (string.IsNullOrEmpty(lastMsgId))
+                            {
+                                lastMsgId = lastObj["message_id"]?.ToString() ?? string.Empty;
+                            }
+                            var segs = ParseOneBotSegments(lastObj["message"], lastObj["raw_message"]?.ToString(), out _);
+                            preview = BuildSegmentsPreview(segs);
+                            if (isGroup && !string.IsNullOrWhiteSpace(preview))
+                            {
+                                string? senderNick = lastObj["sender"]?["card"]?.Value<string>();
+                                if (string.IsNullOrWhiteSpace(senderNick))
+                                {
+                                    senderNick = lastObj["sender"]?["nickname"]?.Value<string>();
+                                }
+                                if (!string.IsNullOrWhiteSpace(senderNick))
+                                {
+                                    preview = $"{senderNick}: {preview}";
+                                }
+                            }
                         }
 
                         await _repository.UpsertChatAsync(new HubChatDto
@@ -366,46 +399,24 @@ namespace AnnaHub.Core.Adapters.OneBot11
                             AvatarUrl = isGroup
                                 ? $"https://p.qlogo.cn/gh/{peerUin}/{peerUin}/100"
                                 : $"https://q1.qlogo.cn/g?b=qq&nk={peerUin}&s=100",
+                            LastMessageId = string.IsNullOrEmpty(lastMsgId) ? string.Empty : $"qq:{lastMsgId}",
                             LastMessagePreview = preview,
                             LastMessageTime = msgTime
                         }, ct).ConfigureAwait(false);
                         recentCount++;
                     }
+                    Console.WriteLine($"[OneBot11] get_recent_contact status={status} retcode={retcode} synced={recentCount}");
                 }
-            }
-            catch
-            {
-                // OneBot 11 implementation may not support get_recent_contact
-            }
-
-            if (recentCount == 0)
-            {
-                foreach (var kv in groupNames)
+                else
                 {
-                    await _repository.UpsertChatAsync(new HubChatDto
-                    {
-                        Platform = Platform,
-                        ChatId = $"qq:group:{kv.Key}",
-                        ChatType = "group",
-                        Title = kv.Value,
-                        AvatarUrl = $"https://p.qlogo.cn/gh/{kv.Key}/{kv.Key}/100",
-                        LastMessageTime = 0
-                    }, ct).ConfigureAwait(false);
-                }
-
-                foreach (var kv in contactNames)
-                {
-                    await _repository.UpsertChatAsync(new HubChatDto
-                    {
-                        Platform = Platform,
-                        ChatId = $"qq:private:{kv.Key}",
-                        ChatType = "private",
-                        Title = kv.Value,
-                        AvatarUrl = $"https://q1.qlogo.cn/g?b=qq&nk={kv.Key}&s=100",
-                        LastMessageTime = 0
-                    }, ct).ConfigureAwait(false);
+                    Console.WriteLine($"[OneBot11] get_recent_contact unavailable status={status} retcode={retcode} wording={recentResp.Value<string>("wording")}");
                 }
             }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[OneBot11] get_recent_contact failed: {ex.Message}");
+            }
+            _ = recentCount;
         }
 
         private async Task ReceiveLoopAsync(CancellationToken ct)
@@ -438,11 +449,45 @@ namespace AnnaHub.Core.Adapters.OneBot11
                     if (postType == "message" || postType == "message_sent")
                     {
                         bool isGroup = obj.Value<string>("message_type") == "group";
-                        string chatId = isGroup
-                            ? $"qq:group:{obj.Value<long>("group_id")}"
-                            : $"qq:private:{obj.Value<long>("user_id")}";
+                        long targetNum = isGroup
+                            ? obj.Value<long>("group_id")
+                            : (postType == "message_sent" && obj["target_id"] != null
+                                ? obj.Value<long>("target_id")
+                                : obj.Value<long>("user_id"));
+                        string targetStr = targetNum.ToString();
+                        string chatId = isGroup ? $"qq:group:{targetStr}" : $"qq:private:{targetStr}";
                         var msg = MapOneBotMessage(obj, chatId);
                         msg.IsOutgoing = postType == "message_sent" || msg.SenderId == SelfId;
+
+                        string chatTitle = isGroup
+                            ? (_groupNames.TryGetValue(targetStr, out var gn) ? gn : (obj["group_name"]?.Value<string>() ?? targetStr))
+                            : (_contactNames.TryGetValue(targetStr, out var cn) ? cn : msg.SenderName);
+                        string chatAvatar = isGroup
+                            ? $"https://p.qlogo.cn/gh/{targetStr}/{targetStr}/100"
+                            : $"https://q1.qlogo.cn/g?b=qq&nk={targetStr}&s=100";
+                        string preview = BuildSegmentsPreview(msg.Segments);
+                        if (isGroup && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(msg.SenderName))
+                        {
+                            preview = $"{msg.SenderName}: {preview}";
+                        }
+
+                        EventReceived?.Invoke(this, new HubAdapterEvent
+                        {
+                            Platform = Platform,
+                            Event = "chat.updated",
+                            Timestamp = msg.Timestamp,
+                            Data = JToken.FromObject(new HubChatDto
+                            {
+                                Platform = Platform,
+                                ChatId = chatId,
+                                ChatType = isGroup ? "group" : "private",
+                                Title = chatTitle,
+                                AvatarUrl = chatAvatar,
+                                LastMessageId = msg.MessageId,
+                                LastMessagePreview = preview,
+                                LastMessageTime = msg.Timestamp
+                            })
+                        });
 
                         EventReceived?.Invoke(this, new HubAdapterEvent
                         {
@@ -478,38 +523,15 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private HubMessageDto MapOneBotMessage(JObject obj, string chatId)
         {
             long timeSec = obj.Value<long?>("time") ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            string senderId = $"qq:{obj.Value<long>("user_id")}";
-            string senderName = obj["sender"]?["card"]?.Value<string>();
+            long rawSenderId = obj.Value<long>("user_id");
+            string senderId = $"qq:{rawSenderId}";
+            string? senderName = obj["sender"]?["card"]?.Value<string>();
             if (string.IsNullOrWhiteSpace(senderName))
             {
                 senderName = obj["sender"]?["nickname"]?.Value<string>() ?? senderId;
             }
 
-            var segments = new List<HubSegmentDto>();
-            if (obj["message"] is JArray arr)
-            {
-                foreach (var item in arr)
-                {
-                    string? type = item.Value<string>("type");
-                    var data = item["data"] as JObject;
-                    if (type == "text")
-                    {
-                        segments.Add(new HubSegmentDto { Type = "text", Text = data?.Value<string>("text") ?? string.Empty });
-                    }
-                    else if (type == "image" || type == "video" || type == "file" || type == "record")
-                    {
-                        segments.Add(new HubSegmentDto
-                        {
-                            Type = type == "record" ? "audio" : type,
-                            Url = data?.Value<string>("url") ?? data?.Value<string>("file")
-                        });
-                    }
-                }
-            }
-            else if (obj["raw_message"] != null)
-            {
-                segments.Add(new HubSegmentDto { Type = "text", Text = obj.Value<string>("raw_message") });
-            }
+            var segments = ParseOneBotSegments(obj["message"], obj["raw_message"]?.ToString(), out string? replyToMessageId);
 
             return new HubMessageDto
             {
@@ -518,10 +540,163 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 MessageId = $"qq:{obj.Value<long>("message_id")}",
                 SenderId = senderId,
                 SenderName = senderName,
+                SenderAvatarUrl = rawSenderId > 0 ? $"https://q1.qlogo.cn/g?b=qq&nk={rawSenderId}&s=100" : string.Empty,
+                ReplyToMessageId = replyToMessageId,
                 Timestamp = timeSec * 1000,
                 IsOutgoing = senderId == SelfId,
                 Segments = segments
             };
+        }
+
+        private List<HubSegmentDto> ParseOneBotSegments(JToken? messageToken, string? rawMessage, out string? replyToMessageId)
+        {
+            replyToMessageId = null;
+            var segments = new List<HubSegmentDto>();
+
+            if (messageToken is JArray arr)
+            {
+                foreach (var item in arr)
+                {
+                    string? type = item.Value<string>("type");
+                    var data = item["data"] as JObject;
+                    switch (type)
+                    {
+                        case "text":
+                            segments.Add(new HubSegmentDto { Type = "text", Text = data?.Value<string>("text") ?? string.Empty });
+                            break;
+                        case "at":
+                        {
+                            string? qq = data?.Value<string>("qq");
+                            if (!string.IsNullOrEmpty(qq))
+                            {
+                                string targetName = data?.Value<string>("name") ?? string.Empty;
+                                if (string.IsNullOrWhiteSpace(targetName) && !string.Equals(qq, "all", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    targetName = _contactNames.TryGetValue(qq, out var cn) ? cn : qq;
+                                }
+                                segments.Add(new HubSegmentDto
+                                {
+                                    Type = "at",
+                                    TargetId = string.Equals(qq, "all", StringComparison.OrdinalIgnoreCase) ? "all" : $"qq:{qq}",
+                                    TargetName = string.Equals(qq, "all", StringComparison.OrdinalIgnoreCase) ? "全体成员" : targetName,
+                                    Text = string.Equals(qq, "all", StringComparison.OrdinalIgnoreCase) ? "@全体成员" : $"@{targetName}"
+                                });
+                            }
+                            break;
+                        }
+                        case "face":
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = "face",
+                                TargetId = data?.Value<string>("id") ?? string.Empty,
+                                Text = "[表情]"
+                            });
+                            break;
+                        case "mface":
+                        case "marketface":
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = "text",
+                                Text = data?.Value<string>("summary") ?? "[动画表情]"
+                            });
+                            break;
+                        case "image":
+                        case "video":
+                        case "file":
+                        case "record":
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = type == "record" ? "audio" : type,
+                                Url = data?.Value<string>("url") ?? data?.Value<string>("file"),
+                                FileName = data?.Value<string>("file") ?? data?.Value<string>("name"),
+                                Text = data?.Value<string>("summary")
+                            });
+                            break;
+                        case "reply":
+                        {
+                            string? rid = data?.Value<string>("id");
+                            if (!string.IsNullOrEmpty(rid))
+                            {
+                                replyToMessageId = $"qq:{rid}";
+                            }
+                            break;
+                        }
+                        case "forward":
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = "forward",
+                                TargetId = data?.Value<string>("id") ?? string.Empty,
+                                Text = "[聊天记录]"
+                            });
+                            break;
+                        case "json":
+                        {
+                            string preview = "[卡片消息]";
+                            string? jsonText = data?.Value<string>("data");
+                            if (!string.IsNullOrWhiteSpace(jsonText))
+                            {
+                                try
+                                {
+                                    var card = JObject.Parse(jsonText);
+                                    string? prompt = card.Value<string>("prompt");
+                                    if (!string.IsNullOrWhiteSpace(prompt)) preview = prompt;
+                                }
+                                catch { }
+                            }
+                            segments.Add(new HubSegmentDto { Type = "text", Text = preview });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (segments.Count == 0 && !string.IsNullOrEmpty(rawMessage))
+            {
+                segments.Add(new HubSegmentDto { Type = "text", Text = rawMessage });
+            }
+
+            return segments;
+        }
+
+        private static string BuildSegmentsPreview(IReadOnlyList<HubSegmentDto> segments)
+        {
+            if (segments == null || segments.Count == 0) return string.Empty;
+            var sb = new StringBuilder();
+            foreach (var seg in segments)
+            {
+                if (seg == null) continue;
+                switch (seg.Type)
+                {
+                    case "text":
+                        sb.Append(seg.Text);
+                        break;
+                    case "at":
+                        sb.Append(!string.IsNullOrEmpty(seg.Text) ? seg.Text : $"@{seg.TargetName ?? seg.TargetId}");
+                        break;
+                    case "face":
+                        sb.Append("[表情]");
+                        break;
+                    case "image":
+                        sb.Append(!string.IsNullOrEmpty(seg.Text) ? seg.Text : "[图片]");
+                        break;
+                    case "audio":
+                        sb.Append("[语音]");
+                        break;
+                    case "video":
+                        sb.Append("[视频]");
+                        break;
+                    case "file":
+                        sb.Append(!string.IsNullOrEmpty(seg.FileName) ? $"[文件]{seg.FileName}" : "[文件]");
+                        break;
+                    case "forward":
+                        sb.Append("[聊天记录]");
+                        break;
+                    default:
+                        if (!string.IsNullOrEmpty(seg.Text)) sb.Append(seg.Text);
+                        break;
+                }
+            }
+            return sb.ToString().Trim();
         }
 
         private async Task<JObject> CallApiAsync(string action, JObject args, CancellationToken ct)

@@ -138,13 +138,19 @@ namespace AnnaHub.Core.Storage
                     @unread_count, @is_pinned, @is_muted, @updated_at_ms
                 )
                 ON CONFLICT (chat_key) DO UPDATE SET
-                    chat_type = EXCLUDED.chat_type,
-                    title = EXCLUDED.title,
-                    avatar_url = EXCLUDED.avatar_url,
-                    last_message_id = EXCLUDED.last_message_id,
-                    last_message_preview = EXCLUDED.last_message_preview,
+                    chat_type = COALESCE(NULLIF(EXCLUDED.chat_type, ''), hub_chats.chat_type),
+                    title = COALESCE(NULLIF(EXCLUDED.title, ''), hub_chats.title),
+                    avatar_url = COALESCE(NULLIF(EXCLUDED.avatar_url, ''), hub_chats.avatar_url),
+                    last_message_id = CASE
+                        WHEN EXCLUDED.last_message_ms >= hub_chats.last_message_ms AND EXCLUDED.last_message_id <> '' THEN EXCLUDED.last_message_id
+                        ELSE hub_chats.last_message_id
+                    END,
+                    last_message_preview = CASE
+                        WHEN EXCLUDED.last_message_ms >= hub_chats.last_message_ms AND EXCLUDED.last_message_preview <> '' THEN EXCLUDED.last_message_preview
+                        ELSE hub_chats.last_message_preview
+                    END,
                     last_message_ms = GREATEST(hub_chats.last_message_ms, EXCLUDED.last_message_ms),
-                    unread_count = EXCLUDED.unread_count,
+                    unread_count = GREATEST(hub_chats.unread_count, EXCLUDED.unread_count),
                     is_pinned = EXCLUDED.is_pinned,
                     is_muted = EXCLUDED.is_muted,
                     updated_at_ms = EXCLUDED.updated_at_ms;
