@@ -67,6 +67,7 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 app.UseWebSockets();
 
+app.MapGet("/", () => Results.Redirect("/setup/"));
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 
 app.Map("/ws", (HttpContext ctx, HubRouterService router, IConfiguration cfg) =>

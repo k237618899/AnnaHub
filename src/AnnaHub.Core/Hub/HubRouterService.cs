@@ -116,7 +116,7 @@ namespace AnnaHub.Core.Hub
                         ["server_time_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
                     }),
 
-                    "platforms.list" => OkResponse(id, JArray.FromObject(_adapters.Values.Select(a => new HubPlatformInfo
+                    "platforms.list" or "hub.platforms" => OkResponse(id, JArray.FromObject(_adapters.Values.Select(a => new HubPlatformInfo
                     {
                         Platform = a.Platform,
                         DisplayName = a.DisplayName,
@@ -126,16 +126,16 @@ namespace AnnaHub.Core.Hub
                         Capabilities = a.Capabilities
                     }))),
 
-                    "chats.list" => await HandleChatsListAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "chats.pin" => await HandleChatPinAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "chats.mute" => await HandleChatMuteAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "chats.mark_read" => await HandleChatMarkReadAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "contacts.list" => await HandleContactsListAsync(id, req.Platform, ct).ConfigureAwait(false),
-                    "groups.list" => await HandleGroupsListAsync(id, req.Platform, ct).ConfigureAwait(false),
-                    "messages.history" => await HandleMessagesHistoryAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "messages.send" => await HandleMessagesSendAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "messages.recall" => await HandleMessagesRecallAsync(id, req.Platform, p, ct).ConfigureAwait(false),
-                    "messages.search" => await HandleMessagesSearchAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.list" or "chat.list" => await HandleChatsListAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.pin" or "chat.pin" => await HandleChatPinAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.mute" or "chat.mute" => await HandleChatMuteAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.mark_read" or "chat.mark_read" => await HandleChatMarkReadAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "contacts.list" or "contact.list" => await HandleContactsListAsync(id, req.Platform, ct).ConfigureAwait(false),
+                    "groups.list" or "group.list" => await HandleGroupsListAsync(id, req.Platform, ct).ConfigureAwait(false),
+                    "messages.history" or "message.history" => await HandleMessagesHistoryAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.send" or "message.send" => await HandleMessagesSendAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.recall" or "message.recall" => await HandleMessagesRecallAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.search" or "message.search" => await HandleMessagesSearchAsync(id, req.Platform, p, ct).ConfigureAwait(false),
 
                     _ => ErrorResponse(id, $"Unknown action: {action}")
                 };
@@ -437,6 +437,20 @@ namespace AnnaHub.Core.Hub
             string? resolved = !string.IsNullOrWhiteSpace(platform) ? platform : p.Value<string>("platform");
             if (string.IsNullOrWhiteSpace(resolved) || resolved == HubPlatforms.All)
             {
+                string? chatId = p.Value<string>("chat_id");
+                if (!string.IsNullOrWhiteSpace(chatId))
+                {
+                    int colon = chatId.IndexOf(':');
+                    if (colon > 0)
+                    {
+                        string prefix = chatId.Substring(0, colon).ToLowerInvariant();
+                        if (prefix == HubPlatforms.Qq || prefix == HubPlatforms.Teams ||
+                            prefix == HubPlatforms.WhatsApp || prefix == HubPlatforms.Line)
+                        {
+                            return prefix;
+                        }
+                    }
+                }
                 throw new ArgumentException("platform is required");
             }
             return resolved;
