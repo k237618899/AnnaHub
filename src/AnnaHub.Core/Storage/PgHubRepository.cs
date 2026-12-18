@@ -304,6 +304,36 @@ namespace AnnaHub.Core.Storage
             return affected > 0;
         }
 
+        public async Task<bool> ReplaceMessageIdAsync(
+            string platform,
+            string chatId,
+            string oldMessageId,
+            string newMessageId,
+            long? newTimestamp = null,
+            CancellationToken ct = default)
+        {
+            string oldKey = BuildMessageKey(platform, chatId, oldMessageId);
+            string newKey = BuildMessageKey(platform, chatId, newMessageId);
+
+            const string sql = """
+                UPDATE hub_messages
+                SET message_key = @new_key,
+                    message_id = @new_message_id,
+                    timestamp_ms = COALESCE(@new_timestamp, timestamp_ms)
+                WHERE message_key = @old_key;
+                """;
+
+            await using var conn = await _dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
+            await using var cmd = new NpgsqlCommand(sql, conn);
+            cmd.Parameters.AddWithValue("old_key", oldKey);
+            cmd.Parameters.AddWithValue("new_key", newKey);
+            cmd.Parameters.AddWithValue("new_message_id", newMessageId);
+            cmd.Parameters.AddWithValue("new_timestamp", (object?)newTimestamp ?? DBNull.Value);
+
+            int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            return rows > 0;
+        }
+
         public async Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default)
         {
             ArgumentNullException.ThrowIfNull(message);

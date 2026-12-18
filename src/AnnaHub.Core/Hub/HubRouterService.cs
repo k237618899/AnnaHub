@@ -1,0 +1,459 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using AnnaHub.Contracts;
+using AnnaHub.Core.Storage;
+using Newtonsoft.Json.Linq;
+
+namespace AnnaHub.Core.Hub
+{
+    public sealed class HubRouterService
+    {
+        public const long PendingEchoWindowMs = 600_000;
+
+        private sealed record PendingOutgoingSend(
+            string Platform,
+            string ChatId,
+            string NormalizedText,
+            long TimestampMs,
+            string OptimisticMessageId,
+            string? ClientMsgId);
+
+        private readonly IHubRepository _repository;
+        private readonly ConcurrentDictionary<string, IPlatformAdapter> _adapters = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Func<HubEvent, CancellationToken, Task>> _clients = new(StringComparer.Ordinal);
+        private readonly List<PendingOutgoingSend> _pendingSends = new();
+        private readonly object _pendingLock = new();
+
+        public HubRouterService(IHubRepository repository)
+        {
+            _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+        }
+
+        public void RegisterAdapter(IPlatformAdapter adapter)
+        {
+            ArgumentNullException.ThrowIfNull(adapter);
+            if (_adapters.TryGetValue(adapter.Platform, out var existing))
+            {
+                existing.EventReceived -= OnAdapterEventReceived;
+            }
+
+            _adapters[adapter.Platform] = adapter;
+            adapter.EventReceived += OnAdapterEventReceived;
+        }
+
+        public bool UnregisterAdapter(string platform)
+        {
+            if (_adapters.TryRemove(platform, out var adapter))
+            {
+                adapter.EventReceived -= OnAdapterEventReceived;
+                return true;
+            }
+            return false;
+        }
+
+        public IPlatformAdapter? GetAdapter(string platform)
+            => _adapters.TryGetValue(platform, out var adapter) ? adapter : null;
+
+        public IReadOnlyCollection<IPlatformAdapter> GetAdapters()
+            => _adapters.Values.ToArray();
+
+        public string RegisterClient(Func<HubEvent, CancellationToken, Task> sender)
+        {
+            string id = Guid.NewGuid().ToString("N");
+            _clients[id] = sender;
+            return id;
+        }
+
+        public void UnregisterClient(string clientId)
+        {
+            _clients.TryRemove(clientId, out _);
+        }
+
+        public async Task BroadcastEventAsync(HubEvent evt, CancellationToken ct = default)
+        {
+            var dead = new List<string>();
+            foreach (var (clientId, sender) in _clients)
+            {
+                try
+                {
+                    await sender(evt, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    dead.Add(clientId);
+                }
+            }
+
+            foreach (var id in dead)
+            {
+                _clients.TryRemove(id, out _);
+            }
+        }
+
+        public async Task<HubResponse> HandleClientRpcAsync(HubRequest req, CancellationToken ct = default)
+        {
+            if (req == null)
+            {
+                return ErrorResponse("", "Invalid request");
+            }
+
+            string id = req.Id ?? string.Empty;
+            string action = req.Action ?? string.Empty;
+            JObject p = req.Params ?? new JObject();
+
+            try
+            {
+                return action switch
+                {
+                    "auth.info" => OkResponse(id, new JObject
+                    {
+                        ["authenticated"] = true,
+                        ["server_time_ms"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+                    }),
+
+                    "platforms.list" => OkResponse(id, JArray.FromObject(_adapters.Values.Select(a => new HubPlatformInfo
+                    {
+                        Platform = a.Platform,
+                        DisplayName = a.DisplayName,
+                        Connected = a.Status == AdapterStatus.Connected,
+                        SelfId = a.SelfId ?? string.Empty,
+                        SelfName = a.SelfDisplayName ?? string.Empty,
+                        Capabilities = a.Capabilities
+                    }))),
+
+                    "chats.list" => await HandleChatsListAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.pin" => await HandleChatPinAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.mute" => await HandleChatMuteAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "chats.mark_read" => await HandleChatMarkReadAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "contacts.list" => await HandleContactsListAsync(id, req.Platform, ct).ConfigureAwait(false),
+                    "groups.list" => await HandleGroupsListAsync(id, req.Platform, ct).ConfigureAwait(false),
+                    "messages.history" => await HandleMessagesHistoryAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.send" => await HandleMessagesSendAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.recall" => await HandleMessagesRecallAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.search" => await HandleMessagesSearchAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+
+                    _ => ErrorResponse(id, $"Unknown action: {action}")
+                };
+            }
+            catch (Exception ex)
+            {
+                return ErrorResponse(id, ex.Message);
+            }
+        }
+
+        private async Task<HubResponse> HandleChatsListAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
+            string? cursor = p.Value<string>("cursor");
+            int limit = p.Value<int?>("limit") ?? 50;
+            var page = await _repository.ListChatsAsync(plat, cursor, limit, ct).ConfigureAwait(false);
+            return OkResponse(id, JToken.FromObject(page));
+        }
+
+        private async Task<HubResponse> HandleChatPinAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            bool isPinned = p.Value<bool?>("is_pinned") ?? true;
+            bool ok = await _repository.SetChatFlagsAsync(plat, chatId, isPinned, null, ct).ConfigureAwait(false);
+            return OkResponse(id, new JObject { ["updated"] = ok });
+        }
+
+        private async Task<HubResponse> HandleChatMuteAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            bool isMuted = p.Value<bool?>("is_muted") ?? true;
+            bool ok = await _repository.SetChatFlagsAsync(plat, chatId, null, isMuted, ct).ConfigureAwait(false);
+            return OkResponse(id, new JObject { ["updated"] = ok });
+        }
+
+        private async Task<HubResponse> HandleChatMarkReadAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            await _repository.MarkChatReadAsync(plat, chatId, ct).ConfigureAwait(false);
+
+            if (_adapters.TryGetValue(plat, out var adapter))
+            {
+                await adapter.MarkReadAsync(chatId, ct).ConfigureAwait(false);
+            }
+
+            return OkResponse(id, new JObject { ["ok"] = true });
+        }
+
+        private async Task<HubResponse> HandleContactsListAsync(string id, string? platform, CancellationToken ct)
+        {
+            string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
+            var contacts = await _repository.ListContactsAsync(plat, ct).ConfigureAwait(false);
+            return OkResponse(id, JArray.FromObject(contacts));
+        }
+
+        private async Task<HubResponse> HandleGroupsListAsync(string id, string? platform, CancellationToken ct)
+        {
+            string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
+            var groups = await _repository.ListGroupsAsync(plat, ct).ConfigureAwait(false);
+            return OkResponse(id, JArray.FromObject(groups));
+        }
+
+        private async Task<HubResponse> HandleMessagesHistoryAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            string? cursor = p.Value<string>("cursor");
+            int limit = p.Value<int?>("limit") ?? 50;
+
+            var page = await _repository.ListMessagesAsync(plat, chatId, cursor, limit, ct).ConfigureAwait(false);
+            if ((page.Items == null || page.Items.Count == 0) && _adapters.TryGetValue(plat, out var adapter))
+            {
+                var remote = await adapter.FetchHistoryAsync(chatId, cursor, limit, ct).ConfigureAwait(false);
+                if (remote.Items != null)
+                {
+                    foreach (var msg in remote.Items)
+                    {
+                        await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                    }
+                    page = remote;
+                }
+            }
+
+            return OkResponse(id, JToken.FromObject(page));
+        }
+
+        private async Task<HubResponse> HandleMessagesSendAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            string? replyTo = p.Value<string>("reply_to_message_id");
+            string? clientMsgId = p.Value<string>("client_msg_id");
+
+            var segments = p["segments"]?.ToObject<List<HubSegmentDto>>() ?? new List<HubSegmentDto>();
+            if (segments.Count == 0)
+            {
+                string? text = p.Value<string>("text");
+                if (!string.IsNullOrEmpty(text))
+                {
+                    segments.Add(new HubSegmentDto { Type = "text", Text = text });
+                }
+            }
+
+            if (!_adapters.TryGetValue(plat, out var adapter))
+            {
+                return ErrorResponse(id, $"Adapter not registered for platform: {plat}");
+            }
+
+            var sent = await adapter.SendMessageAsync(chatId, segments, replyTo, clientMsgId, ct).ConfigureAwait(false);
+            sent.Platform = plat;
+            sent.ChatId = chatId;
+            sent.IsOutgoing = true;
+            if (sent.Timestamp <= 0)
+            {
+                sent.Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
+
+            await _repository.UpsertMessageAsync(sent, ct).ConfigureAwait(false);
+
+            string normalized = NormalizeSegmentsText(sent.Segments ?? segments);
+            TrackPendingOutgoing(plat, chatId, normalized, sent.Timestamp, sent.MessageId, clientMsgId);
+
+            return OkResponse(id, JToken.FromObject(sent));
+        }
+
+        private async Task<HubResponse> HandleMessagesRecallAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? throw new ArgumentException("chat_id is required");
+            string messageId = p.Value<string>("message_id") ?? throw new ArgumentException("message_id is required");
+
+            if (!_adapters.TryGetValue(plat, out var adapter))
+            {
+                return ErrorResponse(id, $"Adapter not registered for platform: {plat}");
+            }
+
+            bool ok = await adapter.RecallMessageAsync(chatId, messageId, ct).ConfigureAwait(false);
+            return OkResponse(id, new JObject { ["recalled"] = ok });
+        }
+
+        private async Task<HubResponse> HandleMessagesSearchAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string? plat = string.IsNullOrWhiteSpace(platform) || platform == HubPlatforms.All ? null : platform;
+            string? chatId = p.Value<string>("chat_id");
+            string query = p.Value<string>("query") ?? string.Empty;
+            string? cursor = p.Value<string>("cursor");
+            int limit = p.Value<int?>("limit") ?? 50;
+
+            var page = await _repository.SearchMessagesAsync(plat, chatId, query, cursor, limit, ct).ConfigureAwait(false);
+            return OkResponse(id, JToken.FromObject(page));
+        }
+
+        private void OnAdapterEventReceived(object? sender, HubAdapterEvent e)
+        {
+            _ = Task.Run(() => HandleAdapterEventAsync(e, CancellationToken.None));
+        }
+
+        public async Task HandleAdapterEventAsync(HubAdapterEvent e, CancellationToken ct = default)
+        {
+            if (e == null) return;
+
+            long ts = e.Timestamp > 0 ? e.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            if (e.Event == "message.created" && e.Data != null)
+            {
+                var msg = e.Data.ToObject<HubMessageDto>();
+                if (msg != null)
+                {
+                    if (string.IsNullOrEmpty(msg.Platform)) msg.Platform = e.Platform;
+                    if (msg.Timestamp <= 0) msg.Timestamp = ts;
+
+                    string? clientMsgId = e.Data["client_msg_id"]?.Value<string>();
+                    if (msg.IsOutgoing && TryConsumePendingOutgoing(msg, clientMsgId, out var pending))
+                    {
+                        await _repository.ReplaceMessageIdAsync(
+                            msg.Platform,
+                            msg.ChatId,
+                            pending.OptimisticMessageId,
+                            msg.MessageId,
+                            msg.Timestamp,
+                            ct).ConfigureAwait(false);
+
+                        await BroadcastEventAsync(new HubEvent
+                        {
+                            Event = "message.created",
+                            Platform = e.Platform,
+                            Timestamp = ts,
+                            Data = JToken.FromObject(msg)
+                        }, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                }
+            }
+            else if (e.Event == "chat.updated" && e.Data != null)
+            {
+                var chat = e.Data.ToObject<HubChatDto>();
+                if (chat != null)
+                {
+                    if (string.IsNullOrEmpty(chat.Platform)) chat.Platform = e.Platform;
+                    await _repository.UpsertChatAsync(chat, ct).ConfigureAwait(false);
+                }
+            }
+
+            await BroadcastEventAsync(new HubEvent
+            {
+                Event = e.Event,
+                Platform = e.Platform,
+                Timestamp = ts,
+                Data = e.Data
+            }, ct).ConfigureAwait(false);
+        }
+
+        private void TrackPendingOutgoing(
+            string platform,
+            string chatId,
+            string normalizedText,
+            long timestampMs,
+            string optimisticMessageId,
+            string? clientMsgId)
+        {
+            lock (_pendingLock)
+            {
+                PrunePendingLocked(timestampMs);
+                _pendingSends.Add(new PendingOutgoingSend(
+                    platform,
+                    chatId,
+                    normalizedText,
+                    timestampMs,
+                    optimisticMessageId,
+                    clientMsgId));
+            }
+        }
+
+        private bool TryConsumePendingOutgoing(
+            HubMessageDto incoming,
+            string? clientMsgId,
+            out PendingOutgoingSend matched)
+        {
+            long nowMs = incoming.Timestamp > 0 ? incoming.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string normalized = NormalizeSegmentsText(incoming.Segments);
+
+            lock (_pendingLock)
+            {
+                PrunePendingLocked(nowMs);
+
+                for (int i = 0; i < _pendingSends.Count; i++)
+                {
+                    var p = _pendingSends[i];
+                    if (!string.Equals(p.Platform, incoming.Platform, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(p.ChatId, incoming.ChatId, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    bool clientIdMatch = !string.IsNullOrEmpty(clientMsgId) &&
+                                         string.Equals(p.ClientMsgId, clientMsgId, StringComparison.Ordinal);
+                    bool textMatch = string.Equals(p.NormalizedText, normalized, StringComparison.Ordinal) &&
+                                     Math.Abs(nowMs - p.TimestampMs) <= PendingEchoWindowMs;
+
+                    if (clientIdMatch || textMatch)
+                    {
+                        matched = p;
+                        _pendingSends.RemoveAt(i);
+                        return true;
+                    }
+                }
+            }
+
+            matched = default!;
+            return false;
+        }
+
+        private void PrunePendingLocked(long referenceMs)
+        {
+            _pendingSends.RemoveAll(p => referenceMs - p.TimestampMs > PendingEchoWindowMs);
+        }
+
+        private static string NormalizeSegmentsText(IEnumerable<HubSegmentDto>? segments)
+        {
+            if (segments == null) return string.Empty;
+            var sb = new StringBuilder();
+            foreach (var seg in segments)
+            {
+                if (!string.IsNullOrEmpty(seg.Text))
+                {
+                    sb.Append(seg.Text.Trim());
+                }
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static string ResolvePlatform(string? platform, JObject p)
+        {
+            string? resolved = !string.IsNullOrWhiteSpace(platform) ? platform : p.Value<string>("platform");
+            if (string.IsNullOrWhiteSpace(resolved) || resolved == HubPlatforms.All)
+            {
+                throw new ArgumentException("platform is required");
+            }
+            return resolved;
+        }
+
+        private static HubResponse OkResponse(string id, JToken data) => new()
+        {
+            Id = id,
+            Ok = true,
+            Data = data
+        };
+
+        private static HubResponse ErrorResponse(string id, string error) => new()
+        {
+            Id = id,
+            Ok = false,
+            Error = error
+        };
+    }
+}
