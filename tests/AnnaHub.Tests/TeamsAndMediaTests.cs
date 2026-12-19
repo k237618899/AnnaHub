@@ -50,7 +50,7 @@ namespace AnnaHub.Tests
             JObject graphBody = TeamsHubAdapter.BuildGraphBody(segments);
             string html = graphBody["body"]?["content"]?.Value<string>() ?? string.Empty;
 
-            Assert.Contains("Hi 👍", html);
+            Assert.Contains("Hi 👍", System.Net.WebUtility.HtmlDecode(html));
             Assert.Contains("../hostedContents/1/$value", html);
 
             var hosted = graphBody["hostedContents"] as JArray;

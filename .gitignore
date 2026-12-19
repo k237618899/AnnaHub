@@ -5,6 +5,7 @@
 
 # dotenv files
 .env
+docker-compose.override.yml
 
 # User-specific files
 *.rsuser

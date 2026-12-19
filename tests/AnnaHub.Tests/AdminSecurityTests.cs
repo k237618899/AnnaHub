@@ -21,7 +21,7 @@ namespace AnnaHub.Tests
             public Task InitializeAsync(CancellationToken ct = default) => Task.CompletedTask;
             public Task UpsertChatAsync(HubChatDto chat, CancellationToken ct = default) => Task.CompletedTask;
             public Task<HubPageResult<HubChatDto>> ListChatsAsync(string? platform, string? cursor, int limit, CancellationToken ct = default)
-                => Task.FromResult(new HubPageResult<HubChatDto>(Array.Empty<HubChatDto>(), null, false));
+                => Task.FromResult(new HubPageResult<HubChatDto> { Items = new List<HubChatDto>(), NextCursor = null, HasMore = false });
             public Task<bool> SetChatFlagsAsync(string platform, string chatId, bool? isPinned, bool? isMuted, CancellationToken ct = default) => Task.FromResult(true);
             public Task<bool> MarkChatReadAsync(string platform, string chatId, CancellationToken ct = default) => Task.FromResult(true);
             public Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default)
@@ -29,9 +29,9 @@ namespace AnnaHub.Tests
             public Task<bool> ReplaceMessageIdAsync(string platform, string chatId, string oldMessageId, string newMessageId, long? newTimestamp = null, CancellationToken ct = default)
                 => Task.FromResult(true);
             public Task<HubPageResult<HubMessageDto>> ListMessagesAsync(string platform, string chatId, string? cursor, int limit, CancellationToken ct = default)
-                => Task.FromResult(new HubPageResult<HubMessageDto>(Array.Empty<HubMessageDto>(), null, false));
+                => Task.FromResult(new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>(), NextCursor = null, HasMore = false });
             public Task<HubPageResult<HubMessageDto>> SearchMessagesAsync(string? platform, string? chatId, string query, string? cursor, int limit, CancellationToken ct = default)
-                => Task.FromResult(new HubPageResult<HubMessageDto>(Array.Empty<HubMessageDto>(), null, false));
+                => Task.FromResult(new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>(), NextCursor = null, HasMore = false });
             public Task UpsertContactsAsync(string platform, IReadOnlyList<HubContactDto> contacts, CancellationToken ct = default) => Task.CompletedTask;
             public Task<IReadOnlyList<HubContactDto>> ListContactsAsync(string? platform, CancellationToken ct = default)
                 => Task.FromResult<IReadOnlyList<HubContactDto>>(Array.Empty<HubContactDto>());

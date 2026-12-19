@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -25,12 +27,29 @@ namespace AnnaHub.Core.Media
         private readonly byte[] _hmacKey;
         private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(120) };
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _hwProbeLock = new(1, 1);
+        private readonly long _maxCacheBytes;
+        private readonly TimeSpan _cacheTtl;
+        private readonly string _hwAccelMode;
+        private bool? _nvencAvailable;
+        private long _lastCleanupTicks;
 
         public MediaProxyService(string cacheDir, string? signingSecret = null)
         {
             _cacheDir = cacheDir ?? throw new ArgumentNullException(nameof(cacheDir));
             Directory.CreateDirectory(_cacheDir);
             _hmacKey = SHA256.HashData(Encoding.UTF8.GetBytes(signingSecret ?? "annahub-media-default-secret"));
+
+            int maxMb = int.TryParse(Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_CACHE_MAX_MB"), out int parsedMb) && parsedMb > 0
+                ? parsedMb
+                : 512;
+            int ttlHours = int.TryParse(Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_CACHE_TTL_HOURS"), out int parsedTtl) && parsedTtl > 0
+                ? parsedTtl
+                : 72;
+            _maxCacheBytes = maxMb * 1024L * 1024L;
+            _cacheTtl = TimeSpan.FromHours(ttlHours);
+            _hwAccelMode = (Environment.GetEnvironmentVariable("ANNAHUB_HWACCEL") ?? "auto").Trim().ToLowerInvariant();
+            MaybeCleanupCache(force: true);
         }
 
         public string CreateToken(string mediaId)
@@ -85,15 +104,14 @@ namespace AnnaHub.Core.Media
             if (string.Equals(transcode, "mp4", StringComparison.OrdinalIgnoreCase))
             {
                 string mp4Path = Path.Combine(_cacheDir, $"{safeId}.h264.mp4");
-                if (!File.Exists(mp4Path))
+                if (!IsNonEmptyFile(mp4Path))
                 {
-                    await TryRunFfmpegAsync(
-                        $"-y -i \"{sourcePath}\" -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -c:a aac \"{mp4Path}\"",
-                        ct).ConfigureAwait(false);
+                    await TranscodeVideoWithFallbackAsync(sourcePath, mp4Path, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);
                 }
 
-                if (File.Exists(mp4Path))
+                if (IsNonEmptyFile(mp4Path))
                 {
+                    TouchFile(mp4Path);
                     return new MediaFileResult(mp4Path, "video/mp4");
                 }
             }
@@ -169,6 +187,8 @@ namespace AnnaHub.Core.Media
             string outPath = Path.Combine(_cacheDir, $"proxy_{hash}{outExt}");
             if (IsNonEmptyFile(outPath))
             {
+                TouchFile(outPath);
+                MaybeCleanupCache(force: false);
                 return new MediaProxyResult(new MediaFileResult(outPath, outMime));
             }
 
@@ -178,6 +198,7 @@ namespace AnnaHub.Core.Media
             {
                 if (IsNonEmptyFile(outPath))
                 {
+                    TouchFile(outPath);
                     return new MediaProxyResult(new MediaFileResult(outPath, outMime));
                 }
 
@@ -228,6 +249,22 @@ namespace AnnaHub.Core.Media
                     }
                 }
 
+                if (normalizedKind == "video")
+                {
+                    var (videoOk, videoErr) = await TranscodeVideoWithFallbackAsync(
+                        srcPath,
+                        outPath,
+                        TimeSpan.FromSeconds(ffmpegTimeoutSec),
+                        ct).ConfigureAwait(false);
+                    if (videoOk && IsNonEmptyFile(outPath))
+                    {
+                        MaybeCleanupCache(force: false);
+                        return new MediaProxyResult(new MediaFileResult(outPath, outMime));
+                    }
+
+                    return new MediaProxyResult(null, Error: videoErr ?? "Video transcode failed");
+                }
+
                 string tmpOut = $"{outPath}.{Guid.NewGuid():N}.tmp";
                 string ffmpegArgs = normalizedKind switch
                 {
@@ -237,8 +274,6 @@ namespace AnnaHub.Core.Media
                         $"-y -i \"{srcPath}\" -frames:v 1 -q:v 3 -f {ffmpegFormat} \"{tmpOut}\"",
                     "audio" =>
                         $"-y -i \"{srcPath}\" -vn -ar 24000 -ac 1 -b:a 48k -f {ffmpegFormat} \"{tmpOut}\"",
-                    "video" =>
-                        $"-y -i \"{srcPath}\" -vf \"scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -c:v libx264 -preset veryfast -crf 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f {ffmpegFormat} \"{tmpOut}\"",
                     _ => string.Empty
                 };
 
@@ -250,15 +285,12 @@ namespace AnnaHub.Core.Media
                         if (ok && IsNonEmptyFile(tmpOut))
                         {
                             File.Move(tmpOut, outPath, overwrite: true);
+                            MaybeCleanupCache(force: false);
                             return new MediaProxyResult(new MediaFileResult(outPath, outMime));
                         }
 
                         TryDeleteFile(tmpOut);
                         Console.WriteLine($"[MediaProxy] FFmpeg {normalizedKind} failed: {TrimForLog(stderr)}");
-                        if (normalizedKind == "video")
-                        {
-                            return new MediaProxyResult(null, Error: "Video transcode failed");
-                        }
                     }
                 }
                 catch
@@ -267,8 +299,9 @@ namespace AnnaHub.Core.Media
                     throw;
                 }
 
-                if (normalizedKind != "video" && IsNonEmptyFile(srcPath))
+                if (IsNonEmptyFile(srcPath))
                 {
+                    TouchFile(srcPath);
                     string fallbackMime = !string.IsNullOrWhiteSpace(upstreamMime) ? upstreamMime : outMime;
                     return new MediaProxyResult(new MediaFileResult(srcPath, fallbackMime));
                 }
@@ -278,6 +311,187 @@ namespace AnnaHub.Core.Media
             finally
             {
                 gate.Release();
+            }
+        }
+
+        private async Task<bool> IsNvencAvailableAsync(CancellationToken ct)
+        {
+            if (_hwAccelMode == "cpu" || _hwAccelMode == "none" || _hwAccelMode == "off")
+            {
+                return false;
+            }
+            if (_nvencAvailable.HasValue)
+            {
+                return _nvencAvailable.Value;
+            }
+
+            await _hwProbeLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_nvencAvailable.HasValue)
+                {
+                    return _nvencAvailable.Value;
+                }
+
+                var (ok, stderr) = await TryRunFfmpegAsync(
+                    "-hide_banner -f lavfi -i color=c=black:s=256x256:d=0.1 -frames:v 1 -c:v h264_nvenc -profile:v baseline -f null -",
+                    TimeSpan.FromSeconds(10),
+                    ct).ConfigureAwait(false);
+                _nvencAvailable = ok;
+                if (ok)
+                {
+                    Console.WriteLine("[MediaProxy] Video encoder probe: h264_nvenc (GPU) enabled");
+                }
+                else
+                {
+                    Console.WriteLine($"[MediaProxy] Video encoder probe: falling back to libx264 (CPU): {TrimForLog(stderr)}");
+                }
+                return ok;
+            }
+            finally
+            {
+                _hwProbeLock.Release();
+            }
+        }
+
+        private async Task<(bool Ok, string? Error)> TranscodeVideoWithFallbackAsync(
+            string srcPath,
+            string outPath,
+            TimeSpan timeout,
+            CancellationToken ct)
+        {
+            const string scaleFilter = "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+            bool useNvenc = await IsNvencAvailableAsync(ct).ConfigureAwait(false);
+
+            if (useNvenc)
+            {
+                string tmpGpu = $"{outPath}.{Guid.NewGuid():N}.tmp";
+                var sw = Stopwatch.StartNew();
+                try
+                {
+                    string nvencArgs = $"-y -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v h264_nvenc -preset p4 -rc vbr -cq 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpGpu}\"";
+                    var (ok, stderr) = await TryRunFfmpegAsync(nvencArgs, timeout, ct).ConfigureAwait(false);
+                    sw.Stop();
+                    if (ok && IsNonEmptyFile(tmpGpu))
+                    {
+                        File.Move(tmpGpu, outPath, overwrite: true);
+                        Console.WriteLine($"[MediaProxy] Video transcoded via h264_nvenc in {sw.ElapsedMilliseconds}ms ({new FileInfo(outPath).Length / 1024} KB)");
+                        return (true, null);
+                    }
+                    TryDeleteFile(tmpGpu);
+                    Console.WriteLine($"[MediaProxy] h264_nvenc failed ({sw.ElapsedMilliseconds}ms), falling back to libx264: {TrimForLog(stderr)}");
+                }
+                catch
+                {
+                    TryDeleteFile(tmpGpu);
+                    throw;
+                }
+            }
+
+            string tmpCpu = $"{outPath}.{Guid.NewGuid():N}.tmp";
+            var swCpu = Stopwatch.StartNew();
+            try
+            {
+                string cpuArgs = $"-y -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v libx264 -preset veryfast -crf 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpCpu}\"";
+                var (ok, stderr) = await TryRunFfmpegAsync(cpuArgs, timeout, ct).ConfigureAwait(false);
+                swCpu.Stop();
+                if (ok && IsNonEmptyFile(tmpCpu))
+                {
+                    File.Move(tmpCpu, outPath, overwrite: true);
+                    Console.WriteLine($"[MediaProxy] Video transcoded via libx264 in {swCpu.ElapsedMilliseconds}ms ({new FileInfo(outPath).Length / 1024} KB)");
+                    return (true, null);
+                }
+                TryDeleteFile(tmpCpu);
+                Console.WriteLine($"[MediaProxy] libx264 failed ({swCpu.ElapsedMilliseconds}ms): {TrimForLog(stderr)}");
+                return (false, "Video transcode failed");
+            }
+            catch
+            {
+                TryDeleteFile(tmpCpu);
+                throw;
+            }
+        }
+
+        private void MaybeCleanupCache(bool force)
+        {
+            long nowTicks = DateTime.UtcNow.Ticks;
+            long prevTicks = Interlocked.Read(ref _lastCleanupTicks);
+            if (!force && prevTicks > 0 && (nowTicks - prevTicks) < TimeSpan.FromMinutes(10).Ticks)
+            {
+                return;
+            }
+            if (Interlocked.CompareExchange(ref _lastCleanupTicks, nowTicks, prevTicks) != prevTicks && !force)
+            {
+                return;
+            }
+
+            try
+            {
+                var dir = new DirectoryInfo(_cacheDir);
+                if (!dir.Exists) return;
+
+                DateTime utcNow = DateTime.UtcNow;
+                var activeFiles = new List<FileInfo>();
+                long totalBytes = 0;
+
+                foreach (var fi in dir.EnumerateFiles())
+                {
+                    TimeSpan age = utcNow - fi.LastWriteTimeUtc;
+                    if (fi.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (age > TimeSpan.FromMinutes(30))
+                        {
+                            TryDeleteFile(fi.FullName);
+                        }
+                        continue;
+                    }
+
+                    if (age > _cacheTtl)
+                    {
+                        TryDeleteFile(fi.FullName);
+                        continue;
+                    }
+
+                    activeFiles.Add(fi);
+                    totalBytes += fi.Length;
+                }
+
+                if (totalBytes <= _maxCacheBytes) return;
+
+                long targetBytes = (long)(_maxCacheBytes * 0.85);
+                int evicted = 0;
+                foreach (var fi in activeFiles.OrderBy(f => f.LastWriteTimeUtc))
+                {
+                    if (totalBytes <= targetBytes) break;
+                    if ((utcNow - fi.LastWriteTimeUtc) < TimeSpan.FromMinutes(2)) continue;
+                    long len = fi.Length;
+                    TryDeleteFile(fi.FullName);
+                    if (!File.Exists(fi.FullName))
+                    {
+                        totalBytes -= len;
+                        evicted++;
+                    }
+                }
+
+                if (evicted > 0)
+                {
+                    Console.WriteLine($"[MediaProxy] Cache cleanup evicted {evicted} file(s); remaining ~{totalBytes / (1024 * 1024)} MB");
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[MediaProxy] Cache cleanup error: {ex.Message}");
+            }
+        }
+
+        private static void TouchFile(string path)
+        {
+            try
+            {
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+            }
+            catch
+            {
             }
         }
 
