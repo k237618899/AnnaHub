@@ -382,7 +382,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     string topic = (c["topic"]?.ToString() ?? string.Empty).Trim();
 
                     var previewObj = c["lastMessagePreview"] as JObject;
-                    var previewUser = previewObj?["from"]?["user"] as JObject;
+                    var previewUser = ExtractUserObject(previewObj);
                     string previewName = previewUser?["displayName"]?.ToString() ?? string.Empty;
 
                     if (!string.IsNullOrEmpty(topic))
@@ -449,7 +449,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     {
                         for (int i = sortedMsgs.Count - 1; i >= 0; i--)
                         {
-                            var u = sortedMsgs[i]["from"]?["user"] as JObject;
+                            var u = ExtractUserObject(sortedMsgs[i]);
                             string dn = u?["displayName"]?.ToString() ?? string.Empty;
                             if (!string.IsNullOrEmpty(dn) && !IsSelfUser(u))
                             {
@@ -467,7 +467,7 @@ namespace AnnaHub.Core.Adapters.Teams
                         string rawMid = mo["id"]?.ToString() ?? string.Empty;
                         if (string.IsNullOrEmpty(rawMid)) continue;
 
-                        var user = mo["from"]?["user"] as JObject;
+                        var user = ExtractUserObject(mo);
                         string senderName = user?["displayName"]?.ToString() ?? "Teams User";
                         string senderAad = user?["id"]?.ToString() ?? senderName;
                         bool isSelf = IsSelfUser(user);
@@ -477,7 +477,8 @@ namespace AnnaHub.Core.Adapters.Teams
                             if (string.IsNullOrEmpty(SelfDisplayName)) SelfDisplayName = senderName;
                         }
 
-                        string bodyHtml = mo["body"]?["content"]?.ToString() ?? string.Empty;
+                        var bodyObj = mo["body"] as JObject;
+                        string bodyHtml = bodyObj?["content"]?.ToString() ?? string.Empty;
                         string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
                         if (string.IsNullOrWhiteSpace(text)) text = "[Empty]";
                         long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
@@ -590,6 +591,9 @@ namespace AnnaHub.Core.Adapters.Teams
                 _pollLock.Release();
             }
         }
+
+        private static JObject? ExtractUserObject(JObject? msg)
+            => (msg?["from"] as JObject)?["user"] as JObject;
 
         private bool IsSelfUser(JObject? userObj)
         {
