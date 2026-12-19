@@ -150,7 +150,7 @@ namespace AnnaHub.Server.Endpoints
                     return new
                     {
                         platform = p,
-                        enabled = cfg?.Enabled ?? false,
+                        enabled = cfg?.Enabled ?? (adapter != null),
                         status = adapter?.Status.ToString() ?? AdapterStatus.Disconnected.ToString(),
                         selfId = adapter?.SelfId,
                         selfDisplayName = adapter?.SelfDisplayName,

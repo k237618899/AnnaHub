@@ -1,0 +1,1094 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/gorilla/websocket"
+	_ "github.com/mattn/go-sqlite3"
+	"github.com/skip2/go-qrcode"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+)
+
+const platformID = "whatsapp"
+
+type HubEnvelope struct {
+	Type    string      `json:"type"`
+	Payload interface{} `json:"payload"`
+}
+
+type RegisterPayload struct {
+	Platform     string          `json:"platform"`
+	DisplayName  string          `json:"display_name"`
+	SelfID       string          `json:"self_id,omitempty"`
+	SelfName     string          `json:"self_name,omitempty"`
+	Capabilities HubCapabilities `json:"capabilities"`
+}
+
+type HubCapabilities struct {
+	SupportsReply        bool `json:"supports_reply"`
+	SupportsRecall       bool `json:"supports_recall"`
+	SupportsMediaUpload  bool `json:"supports_media_upload"`
+	SupportsReadReceipts bool `json:"supports_read_receipts"`
+	SupportsHistory      bool `json:"supports_history"`
+}
+
+type EventPayload struct {
+	Platform  string      `json:"platform"`
+	Event     string      `json:"event"`
+	Timestamp int64       `json:"timestamp"`
+	Data      interface{} `json:"data"`
+}
+
+type CallRequest struct {
+	ID     string          `json:"id"`
+	Action string          `json:"action"`
+	Params json.RawMessage `json:"params"`
+}
+
+type HubResponse struct {
+	ID    string      `json:"id"`
+	Ok    bool        `json:"ok"`
+	Data  interface{} `json:"data,omitempty"`
+	Error *string     `json:"error,omitempty"`
+}
+
+type HubSegment struct {
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	Url        string `json:"url,omitempty"`
+	FileID     string `json:"file_id,omitempty"`
+	FileName   string `json:"file_name,omitempty"`
+	MimeType   string `json:"mime_type,omitempty"`
+	FileSize   *int64 `json:"file_size,omitempty"`
+	TargetID   string `json:"target_id,omitempty"`
+	TargetName string `json:"target_name,omitempty"`
+}
+
+type HubMessage struct {
+	Platform         string       `json:"platform"`
+	ChatID           string       `json:"chat_id"`
+	MessageID        string       `json:"message_id"`
+	SenderID         string       `json:"sender_id"`
+	SenderName       string       `json:"sender_name"`
+	SenderAvatarUrl  string       `json:"sender_avatar_url,omitempty"`
+	Timestamp        int64        `json:"timestamp"`
+	ReplyToMessageID string       `json:"reply_to_message_id,omitempty"`
+	IsOutgoing       bool         `json:"is_outgoing"`
+	Segments         []HubSegment `json:"segments"`
+}
+
+type HubChat struct {
+	Platform           string `json:"platform"`
+	ChatID             string `json:"chat_id"`
+	ChatType           string `json:"chat_type"`
+	Title              string `json:"title"`
+	AvatarUrl          string `json:"avatar_url,omitempty"`
+	LastMessageID      string `json:"last_message_id,omitempty"`
+	LastMessagePreview string `json:"last_message_preview,omitempty"`
+	LastMessageTime    int64  `json:"last_message_time"`
+}
+
+type HubContact struct {
+	Platform      string `json:"platform"`
+	UserID        string `json:"user_id"`
+	DisplayName   string `json:"display_name"`
+	CategoryName  string `json:"category_name,omitempty"`
+	CategoryOrder int    `json:"category_order,omitempty"`
+}
+
+type HubGroup struct {
+	Platform    string `json:"platform"`
+	GroupID     string `json:"group_id"`
+	Title       string `json:"title"`
+	MemberCount int    `json:"member_count,omitempty"`
+}
+
+type Bridge struct {
+	wsURL        string
+	httpBase     string
+	adapterToken string
+	client       *whatsmeow.Client
+	httpClient   *http.Client
+
+	connMu     sync.Mutex
+	conn       *websocket.Conn
+	statusMu   sync.RWMutex
+	status     string
+	qrDataURI  string
+	groupNames map[string]string
+}
+
+func envOrDefault(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func main() {
+	wsURL := envOrDefault("ANNAHUB_INTERNAL_WS", "ws://annahub:8080/internal/adapter")
+	httpBase := strings.TrimRight(envOrDefault("ANNAHUB_HTTP_BASE", "http://annahub:8080"), "/")
+	token := strings.TrimSpace(os.Getenv("ANNAHUB_ADAPTER_TOKEN"))
+	dbPath := envOrDefault("WA_SESSION_DB", "/data/whatsapp/session.db")
+
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		log.Fatalf("[WA] failed creating session dir: %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	dbLog := waLog.Stdout("WA-DB", "WARN", true)
+	dsn := fmt.Sprintf("file:%s?_foreign_keys=on", dbPath)
+	container, err := sqlstore.New(ctx, "sqlite3", dsn, dbLog)
+	if err != nil {
+		log.Fatalf("[WA] failed opening sqlite store: %v", err)
+	}
+
+	deviceStore, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		log.Fatalf("[WA] failed getting device store: %v", err)
+	}
+
+	clientLog := waLog.Stdout("WA", "INFO", true)
+	client := whatsmeow.NewClient(deviceStore, clientLog)
+
+	bridge := &Bridge{
+		wsURL:        wsURL,
+		httpBase:     httpBase,
+		adapterToken: token,
+		client:       client,
+		httpClient:   &http.Client{Timeout: 60 * time.Second},
+		status:       "Connecting",
+		groupNames:   make(map[string]string),
+	}
+
+	client.AddEventHandler(bridge.handleWAEvent)
+
+	go bridge.runHubLoop(ctx)
+	go bridge.startWhatsApp(ctx)
+
+	<-ctx.Done()
+	log.Println("[WA] shutting down...")
+	client.Disconnect()
+}
+
+func (b *Bridge) startWhatsApp(ctx context.Context) {
+	if b.client.Store.ID == nil {
+		b.setStatus("QrRequired", "")
+		qrChan, err := b.client.GetQRChannel(ctx)
+		if err != nil {
+			log.Printf("[WA] GetQRChannel error: %v", err)
+			b.setStatus("Error", "")
+			return
+		}
+		if err := b.client.Connect(); err != nil {
+			log.Printf("[WA] Connect error (QR mode): %v", err)
+			b.setStatus("Error", "")
+			return
+		}
+		for evt := range qrChan {
+			switch evt.Event {
+			case "code":
+				dataURI := encodeQRDataURI(evt.Code)
+				b.setStatus("QrRequired", dataURI)
+				log.Println("[WA] QR code updated — open AnnaHub /setup and click QR on WhatsApp to scan.")
+			case "success":
+				b.setStatus("Connected", "")
+				log.Println("[WA] QR pairing succeeded!")
+			case "timeout":
+				log.Println("[WA] QR code timed out; restart wa-adapter or reconnect to generate a new QR.")
+				b.setStatus("Disconnected", "")
+			default:
+				log.Printf("[WA] QR event: %s", evt.Event)
+			}
+		}
+		return
+	}
+
+	if err := b.client.Connect(); err != nil {
+		log.Printf("[WA] Connect error: %v", err)
+		b.setStatus("Error", "")
+	}
+}
+
+func encodeQRDataURI(code string) string {
+	png, err := qrcode.Encode(code, qrcode.Medium, 256)
+	if err != nil {
+		return code
+	}
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+}
+
+func (b *Bridge) runHubLoop(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := b.connectAndServeHub(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("[WA] Hub WS disconnected: %v (retrying in 3s)", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Second):
+		}
+	}
+}
+
+func (b *Bridge) connectAndServeHub(ctx context.Context) error {
+	headers := http.Header{}
+	if b.adapterToken != "" {
+		headers.Set("X-Adapter-Token", b.adapterToken)
+	}
+
+	dialer := websocket.Dialer{HandshakeTimeout: 10 * time.Second}
+	conn, _, err := dialer.DialContext(ctx, b.wsURL, headers)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		b.connMu.Lock()
+		b.conn = nil
+		b.connMu.Unlock()
+		_ = conn.Close()
+	}()
+
+	b.connMu.Lock()
+	b.conn = conn
+	b.connMu.Unlock()
+
+	reg := RegisterPayload{
+		Platform:    platformID,
+		DisplayName: "WhatsApp",
+		SelfID:      b.selfID(),
+		SelfName:    b.selfName(),
+		Capabilities: HubCapabilities{
+			SupportsReply:        true,
+			SupportsRecall:       true,
+			SupportsMediaUpload:  true,
+			SupportsReadReceipts: true,
+			SupportsHistory:      false,
+		},
+	}
+	if err := b.sendJSON(HubEnvelope{Type: "register", Payload: reg}); err != nil {
+		return err
+	}
+
+	b.statusMu.RLock()
+	curStatus, curQR := b.status, b.qrDataURI
+	b.statusMu.RUnlock()
+	b.emitStatus(curStatus, curQR)
+
+	if b.client.IsLoggedIn() && b.client.IsConnected() {
+		go b.syncDirectory(ctx)
+	}
+
+	for {
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return err
+		}
+		var call CallRequest
+		if err := json.Unmarshal(data, &call); err != nil || call.ID == "" {
+			continue
+		}
+		go b.handleCall(ctx, call)
+	}
+}
+
+func (b *Bridge) selfID() string {
+	if b.client.Store.ID == nil {
+		return ""
+	}
+	return "whatsapp:" + b.client.Store.ID.ToNonAD().String()
+}
+
+func (b *Bridge) selfName() string {
+	return b.client.Store.PushName
+}
+
+func (b *Bridge) setStatus(status, qr string) {
+	b.statusMu.Lock()
+	b.status = status
+	b.qrDataURI = qr
+	b.statusMu.Unlock()
+	b.emitStatus(status, qr)
+}
+
+func (b *Bridge) emitStatus(status, qr string) {
+	data := map[string]interface{}{
+		"status": status,
+	}
+	if qr != "" {
+		data["qr_code"] = qr
+	} else if status == "Connected" {
+		data["qr_code"] = ""
+	}
+	if sid := b.selfID(); sid != "" {
+		data["self_id"] = sid
+	}
+	if sname := b.selfName(); sname != "" {
+		data["self_name"] = sname
+	}
+	b.emitEvent("platform.status", time.Now().UnixMilli(), data)
+}
+
+func (b *Bridge) sendJSON(v interface{}) error {
+	b.connMu.Lock()
+	defer b.connMu.Unlock()
+	if b.conn == nil {
+		return fmt.Errorf("hub websocket not connected")
+	}
+	return b.conn.WriteJSON(v)
+}
+
+func (b *Bridge) emitEvent(event string, tsMs int64, data interface{}) {
+	_ = b.sendJSON(HubEnvelope{
+		Type: "event",
+		Payload: EventPayload{
+			Platform:  platformID,
+			Event:     event,
+			Timestamp: tsMs,
+			Data:      data,
+		},
+	})
+}
+
+func (b *Bridge) respond(id string, ok bool, data interface{}, errMsg string) {
+	resp := HubResponse{ID: id, Ok: ok, Data: data}
+	if !ok && errMsg != "" {
+		resp.Error = &errMsg
+	}
+	_ = b.sendJSON(HubEnvelope{Type: "response", Payload: resp})
+}
+
+func (b *Bridge) handleWAEvent(rawEvt interface{}) {
+	ctx := context.Background()
+	switch evt := rawEvt.(type) {
+	case *events.Connected:
+		log.Printf("[WA] Connected as %s (%s)", b.selfName(), b.selfID())
+		b.setStatus("Connected", "")
+		go b.syncDirectory(ctx)
+
+	case *events.Disconnected:
+		log.Println("[WA] Disconnected")
+		b.setStatus("Disconnected", "")
+
+	case *events.LoggedOut:
+		log.Printf("[WA] Logged out (reason=%v)", evt.Reason)
+		b.setStatus("QrRequired", "")
+
+	case *events.PushNameSetting:
+		b.emitStatus("Connected", "")
+
+	case *events.Message:
+		msg := b.convertMessage(ctx, evt.Info, evt.Message)
+		if msg == nil {
+			return
+		}
+		b.emitMessageAndChat(msg, evt.Info.Chat)
+
+	case *events.HistorySync:
+		if evt.Data == nil {
+			return
+		}
+		for _, conv := range evt.Data.GetConversations() {
+			chatJIDStr := conv.GetID()
+			if chatJIDStr == "" || strings.Contains(chatJIDStr, "status@broadcast") {
+				continue
+			}
+			chatJID, err := types.ParseJID(chatJIDStr)
+			if err != nil {
+				continue
+			}
+			isGroup := chatJID.Server == types.GroupServer
+			chatTitle := strings.TrimSpace(conv.GetName())
+			var latest *HubMessage
+			for _, hmsg := range conv.GetMessages() {
+				webMsg := hmsg.GetMessage()
+				if webMsg == nil || webMsg.GetMessage() == nil {
+					continue
+				}
+				key := webMsg.GetKey()
+				senderJID := chatJID
+				if p := key.GetParticipant(); p != "" {
+					if pj, err := types.ParseJID(p); err == nil {
+						senderJID = pj
+					}
+				}
+				info := types.MessageInfo{
+					MessageSource: types.MessageSource{
+						Chat:     chatJID,
+						Sender:   senderJID,
+						IsFromMe: key.GetFromMe(),
+						IsGroup:  isGroup,
+					},
+					ID:        types.MessageID(key.GetID()),
+					Timestamp: time.Unix(int64(webMsg.GetMessageTimestamp()), 0),
+					PushName:  webMsg.GetPushName(),
+				}
+				converted := b.convertMessage(ctx, info, webMsg.GetMessage())
+				if converted == nil {
+					continue
+				}
+				b.emitEvent("message.created", converted.Timestamp, converted)
+				if latest == nil || converted.Timestamp >= latest.Timestamp {
+					latest = converted
+				}
+			}
+			if latest != nil {
+				title := b.resolveChatTitle(chatJID, chatTitle, latest.SenderName)
+				b.emitEvent("chat.updated", latest.Timestamp, HubChat{
+					Platform:           platformID,
+					ChatID:             latest.ChatID,
+					ChatType:           chatTypeOf(chatJID),
+					Title:              title,
+					LastMessageID:      latest.MessageID,
+					LastMessagePreview: previewOf(latest.Segments),
+					LastMessageTime:    latest.Timestamp,
+				})
+			}
+		}
+	}
+}
+
+func (b *Bridge) emitMessageAndChat(msg *HubMessage, chatJID types.JID) {
+	b.emitEvent("message.created", msg.Timestamp, msg)
+	title := b.resolveChatTitle(chatJID, "", msg.SenderName)
+	preview := previewOf(msg.Segments)
+	if chatJID.Server == types.GroupServer && msg.SenderName != "" && preview != "" {
+		preview = msg.SenderName + ": " + preview
+	}
+	b.emitEvent("chat.updated", msg.Timestamp, HubChat{
+		Platform:           platformID,
+		ChatID:             msg.ChatID,
+		ChatType:           chatTypeOf(chatJID),
+		Title:              title,
+		LastMessageID:      msg.MessageID,
+		LastMessagePreview: preview,
+		LastMessageTime:    msg.Timestamp,
+	})
+}
+
+func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *waE2E.Message) *HubMessage {
+	if m == nil || info.Chat.Server == types.BroadcastServer {
+		return nil
+	}
+
+	segs := make([]HubSegment, 0, 2)
+	replyTo := ""
+
+	switch {
+	case m.GetConversation() != "":
+		segs = append(segs, HubSegment{Type: "text", Text: m.GetConversation()})
+
+	case m.GetExtendedTextMessage() != nil:
+		ext := m.GetExtendedTextMessage()
+		if ext.GetText() != "" {
+			segs = append(segs, HubSegment{Type: "text", Text: ext.GetText()})
+		}
+		if ci := ext.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+			replyTo = "whatsapp:" + ci.GetStanzaID()
+		}
+
+	case m.GetImageMessage() != nil:
+		img := m.GetImageMessage()
+		if ci := img.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+			replyTo = "whatsapp:" + ci.GetStanzaID()
+		}
+		url := b.downloadAndUploadMedia(ctx, img, "image.jpg", img.GetMimetype())
+		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: img.GetMimetype(), Text: img.GetCaption()})
+		if img.GetCaption() != "" {
+			segs = append(segs, HubSegment{Type: "text", Text: img.GetCaption()})
+		}
+
+	case m.GetVideoMessage() != nil:
+		vid := m.GetVideoMessage()
+		if ci := vid.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+			replyTo = "whatsapp:" + ci.GetStanzaID()
+		}
+		url := b.downloadAndUploadMedia(ctx, vid, "video.mp4", vid.GetMimetype())
+		segs = append(segs, HubSegment{Type: "video", Url: url, MimeType: vid.GetMimetype()})
+		if vid.GetCaption() != "" {
+			segs = append(segs, HubSegment{Type: "text", Text: vid.GetCaption()})
+		}
+
+	case m.GetAudioMessage() != nil:
+		aud := m.GetAudioMessage()
+		url := b.downloadAndUploadMedia(ctx, aud, "voice.ogg", aud.GetMimetype())
+		segs = append(segs, HubSegment{Type: "audio", Url: url, MimeType: aud.GetMimetype()})
+
+	case m.GetDocumentMessage() != nil:
+		doc := m.GetDocumentMessage()
+		fn := doc.GetFileName()
+		if fn == "" {
+			fn = "document.bin"
+		}
+		url := b.downloadAndUploadMedia(ctx, doc, fn, doc.GetMimetype())
+		var sz *int64
+		if doc.FileLength != nil {
+			v := int64(doc.GetFileLength())
+			sz = &v
+		}
+		segs = append(segs, HubSegment{Type: "file", Url: url, FileName: fn, MimeType: doc.GetMimetype(), FileSize: sz})
+
+	case m.GetStickerMessage() != nil:
+		stk := m.GetStickerMessage()
+		url := b.downloadAndUploadMedia(ctx, stk, "sticker.webp", stk.GetMimetype())
+		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: stk.GetMimetype(), Text: "[Sticker]"})
+
+	case m.GetLocationMessage() != nil:
+		loc := m.GetLocationMessage()
+		segs = append(segs, HubSegment{
+			Type: "text",
+			Text: fmt.Sprintf("[Location] %s (%.5f, %.5f)", loc.GetName(), loc.GetDegreesLatitude(), loc.GetDegreesLongitude()),
+		})
+
+	default:
+		return nil
+	}
+
+	if len(segs) == 0 {
+		return nil
+	}
+
+	chatJID := info.Chat.ToNonAD()
+	senderJID := info.Sender.ToNonAD()
+	senderName := strings.TrimSpace(info.PushName)
+	if info.IsFromMe && senderName == "" {
+		senderName = b.selfName()
+	}
+	if senderName == "" {
+		if c, err := b.client.Store.Contacts.GetContact(ctx, senderJID); err == nil && c.Found {
+			if c.FullName != "" {
+				senderName = c.FullName
+			} else if c.PushName != "" {
+				senderName = c.PushName
+			}
+		}
+	}
+	if senderName == "" {
+		senderName = senderJID.User
+	}
+
+	tsMs := info.Timestamp.UnixMilli()
+	if tsMs <= 0 {
+		tsMs = time.Now().UnixMilli()
+	}
+
+	return &HubMessage{
+		Platform:         platformID,
+		ChatID:           "whatsapp:" + chatJID.String(),
+		MessageID:        "whatsapp:" + string(info.ID),
+		SenderID:         "whatsapp:" + senderJID.String(),
+		SenderName:       senderName,
+		Timestamp:        tsMs,
+		ReplyToMessageID: replyTo,
+		IsOutgoing:       info.IsFromMe,
+		Segments:         segs,
+	}
+}
+
+func (b *Bridge) downloadAndUploadMedia(ctx context.Context, dm whatsmeow.DownloadableMessage, fileName, mimeType string) string {
+	data, err := b.client.Download(ctx, dm)
+	if err != nil || len(data) == 0 {
+		log.Printf("[WA] media download failed (%s): %v", fileName, err)
+		return ""
+	}
+	url, err := b.uploadToHubMedia(ctx, data, fileName, mimeType)
+	if err != nil {
+		log.Printf("[WA] media upload to hub failed (%s): %v", fileName, err)
+		return ""
+	}
+	return url
+}
+
+func (b *Bridge) uploadToHubMedia(ctx context.Context, data []byte, fileName, mimeType string) (string, error) {
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", fileName)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", err
+	}
+	if err := writer.Close(); err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.httpBase+"/media/upload", &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	if mimeType != "" {
+		req.Header.Set("X-Mime-Type", mimeType)
+	}
+
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("hub /media/upload HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", err
+	}
+	return parsed.URL, nil
+}
+
+func (b *Bridge) resolveChatTitle(chatJID types.JID, explicitTitle, fallbackSender string) string {
+	if explicitTitle != "" {
+		return explicitTitle
+	}
+	if chatJID.Server == types.GroupServer {
+		b.statusMu.RLock()
+		name := b.groupNames[chatJID.String()]
+		b.statusMu.RUnlock()
+		if name != "" {
+			return name
+		}
+		if info, err := b.client.GetGroupInfo(context.Background(), chatJID); err == nil && info != nil && info.Name != "" {
+			b.statusMu.Lock()
+			b.groupNames[chatJID.String()] = info.Name
+			b.statusMu.Unlock()
+			return info.Name
+		}
+		return chatJID.User
+	}
+	if c, err := b.client.Store.Contacts.GetContact(context.Background(), chatJID); err == nil && c.Found {
+		if c.FullName != "" {
+			return c.FullName
+		}
+		if c.PushName != "" {
+			return c.PushName
+		}
+	}
+	if fallbackSender != "" {
+		return fallbackSender
+	}
+	return chatJID.User
+}
+
+func (b *Bridge) syncDirectory(ctx context.Context) {
+	if !b.client.IsConnected() {
+		return
+	}
+
+	contactsMap, err := b.client.Store.Contacts.GetAllContacts(ctx)
+	if err == nil && len(contactsMap) > 0 {
+		contacts := make([]HubContact, 0, len(contactsMap))
+		for jid, info := range contactsMap {
+			if jid.Server != types.DefaultUserServer {
+				continue
+			}
+			name := info.FullName
+			if name == "" {
+				name = info.PushName
+			}
+			if name == "" {
+				name = info.BusinessName
+			}
+			if name == "" {
+				name = jid.User
+			}
+			contacts = append(contacts, HubContact{
+				Platform:      platformID,
+				UserID:        "whatsapp:" + jid.ToNonAD().String(),
+				DisplayName:   name,
+				CategoryName:  "WhatsApp",
+				CategoryOrder: 500,
+			})
+		}
+		if len(contacts) > 0 {
+			b.emitEvent("contacts.synced", time.Now().UnixMilli(), contacts)
+		}
+	}
+
+	groups, err := b.client.GetJoinedGroups(ctx)
+	if err == nil && len(groups) > 0 {
+		hubGroups := make([]HubGroup, 0, len(groups))
+		b.statusMu.Lock()
+		for _, g := range groups {
+			b.groupNames[g.JID.String()] = g.Name
+			hubGroups = append(hubGroups, HubGroup{
+				Platform:    platformID,
+				GroupID:     "whatsapp:" + g.JID.String(),
+				Title:       g.Name,
+				MemberCount: len(g.Participants),
+			})
+		}
+		b.statusMu.Unlock()
+		b.emitEvent("groups.synced", time.Now().UnixMilli(), hubGroups)
+	}
+}
+
+func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
+	switch call.Action {
+	case "messages.send":
+		b.handleSendMessage(ctx, call)
+	case "messages.recall":
+		b.handleRecall(ctx, call)
+	case "chats.mark_read":
+		b.handleMarkRead(ctx, call)
+	case "directory.sync":
+		b.syncDirectory(ctx)
+		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
+	case "messages.history":
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+	case "logout":
+		err := b.client.Logout(ctx)
+		if err != nil {
+			b.respond(call.ID, false, nil, err.Error())
+			return
+		}
+		b.setStatus("QrRequired", "")
+		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
+	default:
+		b.respond(call.ID, false, nil, "unsupported sidecar action: "+call.Action)
+	}
+}
+
+func (b *Bridge) handleSendMessage(ctx context.Context, call CallRequest) {
+	var params struct {
+		ChatID           string       `json:"chat_id"`
+		Segments         []HubSegment `json:"segments"`
+		ReplyToMessageID string       `json:"reply_to_message_id"`
+		ClientMsgID      string       `json:"client_msg_id"`
+	}
+	if err := json.Unmarshal(call.Params, &params); err != nil {
+		b.respond(call.ID, false, nil, "invalid params: "+err.Error())
+		return
+	}
+
+	jid, err := types.ParseJID(stripPrefix(params.ChatID))
+	if err != nil {
+		b.respond(call.ID, false, nil, "invalid chat_id JID: "+err.Error())
+		return
+	}
+
+	var textParts []string
+	var sentID types.MessageID
+	var sentTS time.Time
+
+	for _, seg := range params.Segments {
+		switch seg.Type {
+		case "text":
+			if seg.Text != "" {
+				textParts = append(textParts, seg.Text)
+			}
+		case "image":
+			data, mime, err := b.fetchOutgoingMediaBytes(ctx, seg)
+			if err != nil {
+				b.respond(call.ID, false, nil, "failed loading image: "+err.Error())
+				return
+			}
+			uploaded, err := b.client.Upload(ctx, data, whatsmeow.MediaImage)
+			if err != nil {
+				b.respond(call.ID, false, nil, "whatsapp image upload failed: "+err.Error())
+				return
+			}
+			if mime == "" {
+				mime = http.DetectContentType(data)
+			}
+			msg := &waE2E.Message{
+				ImageMessage: &waE2E.ImageMessage{
+					URL:           proto.String(uploaded.URL),
+					DirectPath:    proto.String(uploaded.DirectPath),
+					MediaKey:      uploaded.MediaKey,
+					Mimetype:      proto.String(mime),
+					FileEncSHA256: uploaded.FileEncSHA256,
+					FileSHA256:    uploaded.FileSHA256,
+					FileLength:    proto.Uint64(uint64(len(data))),
+					Caption:       proto.String(strings.Join(textParts, "")),
+				},
+			}
+			textParts = nil
+			resp, err := b.client.SendMessage(ctx, jid, msg)
+			if err != nil {
+				b.respond(call.ID, false, nil, err.Error())
+				return
+			}
+			sentID, sentTS = resp.ID, resp.Timestamp
+		case "audio":
+			data, mime, err := b.fetchOutgoingMediaBytes(ctx, seg)
+			if err != nil {
+				b.respond(call.ID, false, nil, "failed loading audio: "+err.Error())
+				return
+			}
+			uploaded, err := b.client.Upload(ctx, data, whatsmeow.MediaAudio)
+			if err != nil {
+				b.respond(call.ID, false, nil, "whatsapp audio upload failed: "+err.Error())
+				return
+			}
+			if mime == "" {
+				mime = "audio/ogg; codecs=opus"
+			}
+			msg := &waE2E.Message{
+				AudioMessage: &waE2E.AudioMessage{
+					URL:           proto.String(uploaded.URL),
+					DirectPath:    proto.String(uploaded.DirectPath),
+					MediaKey:      uploaded.MediaKey,
+					Mimetype:      proto.String(mime),
+					FileEncSHA256: uploaded.FileEncSHA256,
+					FileSHA256:    uploaded.FileSHA256,
+					FileLength:    proto.Uint64(uint64(len(data))),
+				},
+			}
+			resp, err := b.client.SendMessage(ctx, jid, msg)
+			if err != nil {
+				b.respond(call.ID, false, nil, err.Error())
+				return
+			}
+			sentID, sentTS = resp.ID, resp.Timestamp
+		case "file", "video":
+			data, mime, err := b.fetchOutgoingMediaBytes(ctx, seg)
+			if err != nil {
+				b.respond(call.ID, false, nil, "failed loading file: "+err.Error())
+				return
+			}
+			mtype := whatsmeow.MediaDocument
+			if seg.Type == "video" {
+				mtype = whatsmeow.MediaVideo
+			}
+			uploaded, err := b.client.Upload(ctx, data, mtype)
+			if err != nil {
+				b.respond(call.ID, false, nil, "whatsapp upload failed: "+err.Error())
+				return
+			}
+			if mime == "" {
+				mime = http.DetectContentType(data)
+			}
+			var msg *waE2E.Message
+			if seg.Type == "video" {
+				msg = &waE2E.Message{
+					VideoMessage: &waE2E.VideoMessage{
+						URL:           proto.String(uploaded.URL),
+						DirectPath:    proto.String(uploaded.DirectPath),
+						MediaKey:      uploaded.MediaKey,
+						Mimetype:      proto.String(mime),
+						FileEncSHA256: uploaded.FileEncSHA256,
+						FileSHA256:    uploaded.FileSHA256,
+						FileLength:    proto.Uint64(uint64(len(data))),
+					},
+				}
+			} else {
+				fn := seg.FileName
+				if fn == "" {
+					fn = "file.bin"
+				}
+				msg = &waE2E.Message{
+					DocumentMessage: &waE2E.DocumentMessage{
+						URL:           proto.String(uploaded.URL),
+						DirectPath:    proto.String(uploaded.DirectPath),
+						MediaKey:      uploaded.MediaKey,
+						Mimetype:      proto.String(mime),
+						FileName:      proto.String(fn),
+						FileEncSHA256: uploaded.FileEncSHA256,
+						FileSHA256:    uploaded.FileSHA256,
+						FileLength:    proto.Uint64(uint64(len(data))),
+					},
+				}
+			}
+			resp, err := b.client.SendMessage(ctx, jid, msg)
+			if err != nil {
+				b.respond(call.ID, false, nil, err.Error())
+				return
+			}
+			sentID, sentTS = resp.ID, resp.Timestamp
+		}
+	}
+
+	if len(textParts) > 0 {
+		fullText := strings.Join(textParts, "")
+		var msg *waE2E.Message
+		if params.ReplyToMessageID != "" {
+			msg = &waE2E.Message{
+				ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+					Text: proto.String(fullText),
+					ContextInfo: &waE2E.ContextInfo{
+						StanzaID: proto.String(stripPrefix(params.ReplyToMessageID)),
+					},
+				},
+			}
+		} else {
+			msg = &waE2E.Message{Conversation: proto.String(fullText)}
+		}
+		resp, err := b.client.SendMessage(ctx, jid, msg)
+		if err != nil {
+			b.respond(call.ID, false, nil, err.Error())
+			return
+		}
+		sentID, sentTS = resp.ID, resp.Timestamp
+	}
+
+	if sentTS.IsZero() {
+		sentTS = time.Now()
+	}
+	msgIDStr := params.ClientMsgID
+	if sentID != "" {
+		msgIDStr = "whatsapp:" + string(sentID)
+	}
+
+	b.respond(call.ID, true, HubMessage{
+		Platform:         platformID,
+		ChatID:           params.ChatID,
+		MessageID:        msgIDStr,
+		SenderID:         b.selfID(),
+		SenderName:       b.selfName(),
+		Timestamp:        sentTS.UnixMilli(),
+		ReplyToMessageID: params.ReplyToMessageID,
+		IsOutgoing:       true,
+		Segments:         params.Segments,
+	}, "")
+}
+
+func (b *Bridge) fetchOutgoingMediaBytes(ctx context.Context, seg HubSegment) ([]byte, string, error) {
+	url := strings.TrimSpace(seg.Url)
+	if strings.HasPrefix(url, "base64://") {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "base64://"))
+		return raw, seg.MimeType, err
+	}
+	if strings.HasPrefix(url, "/") {
+		url = b.httpBase + url
+	}
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		raw, err := base64.StdEncoding.DecodeString(url)
+		if err == nil && len(raw) > 0 {
+			return raw, seg.MimeType, nil
+		}
+		return nil, "", fmt.Errorf("unsupported media URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("media HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(resp.Body)
+	mime := seg.MimeType
+	if mime == "" {
+		mime = resp.Header.Get("Content-Type")
+	}
+	return data, mime, err
+}
+
+func (b *Bridge) handleRecall(ctx context.Context, call CallRequest) {
+	var params struct {
+		ChatID    string `json:"chat_id"`
+		MessageID string `json:"message_id"`
+	}
+	if err := json.Unmarshal(call.Params, &params); err != nil {
+		b.respond(call.ID, false, nil, err.Error())
+		return
+	}
+	jid, err := types.ParseJID(stripPrefix(params.ChatID))
+	if err != nil {
+		b.respond(call.ID, false, nil, err.Error())
+		return
+	}
+	self := types.EmptyJID
+	if b.client.Store.ID != nil {
+		self = b.client.Store.ID.ToNonAD()
+	}
+	revokeMsg := b.client.BuildRevoke(jid, self, types.MessageID(stripPrefix(params.MessageID)))
+	if _, err := b.client.SendMessage(ctx, jid, revokeMsg); err != nil {
+		b.respond(call.ID, false, nil, err.Error())
+		return
+	}
+	b.respond(call.ID, true, map[string]bool{"ok": true}, "")
+}
+
+func (b *Bridge) handleMarkRead(ctx context.Context, call CallRequest) {
+	var params struct {
+		ChatID     string   `json:"chat_id"`
+		MessageIDs []string `json:"message_ids"`
+	}
+	if err := json.Unmarshal(call.Params, &params); err != nil {
+		b.respond(call.ID, false, nil, err.Error())
+		return
+	}
+	if len(params.MessageIDs) > 0 {
+		jid, err := types.ParseJID(stripPrefix(params.ChatID))
+		if err == nil {
+			ids := make([]types.MessageID, 0, len(params.MessageIDs))
+			for _, id := range params.MessageIDs {
+				ids = append(ids, types.MessageID(stripPrefix(id)))
+			}
+			_ = b.client.MarkRead(ctx, ids, time.Now(), jid, jid)
+		}
+	}
+	b.respond(call.ID, true, map[string]bool{"ok": true}, "")
+}
+
+func chatTypeOf(jid types.JID) string {
+	if jid.Server == types.GroupServer {
+		return "group"
+	}
+	return "private"
+}
+
+func stripPrefix(id string) string {
+	return strings.TrimPrefix(strings.TrimSpace(id), "whatsapp:")
+}
+
+func previewOf(segs []HubSegment) string {
+	var parts []string
+	for _, s := range segs {
+		switch s.Type {
+		case "text":
+			if s.Text != "" {
+				parts = append(parts, s.Text)
+			}
+		case "image":
+			parts = append(parts, "[图片]")
+		case "video":
+			parts = append(parts, "[视频]")
+		case "audio":
+			parts = append(parts, "[语音]")
+		case "file":
+			if s.FileName != "" {
+				parts = append(parts, "[文件]"+s.FileName)
+			} else {
+				parts = append(parts, "[文件]")
+			}
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}

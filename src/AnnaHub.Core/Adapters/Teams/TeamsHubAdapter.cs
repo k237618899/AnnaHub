@@ -164,6 +164,7 @@ namespace AnnaHub.Core.Adapters.Teams
             string json = outboxItem.ToString(Formatting.None);
             await WriteBridgeFileAsync("outbox", fileName, json, ct).ConfigureAwait(false);
 
+            var normalizedSegments = NormalizeOutgoingSegmentsForEcho(segments);
             return new HubMessageDto
             {
                 Platform = Platform,
@@ -174,8 +175,29 @@ namespace AnnaHub.Core.Adapters.Teams
                 Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
                 ReplyToMessageId = replyToMessageId,
                 IsOutgoing = true,
-                Segments = new List<HubSegmentDto>(segments)
+                Segments = normalizedSegments
             };
+        }
+
+        public static List<HubSegmentDto> NormalizeOutgoingSegmentsForEcho(IReadOnlyList<HubSegmentDto>? segments)
+        {
+            var result = new List<HubSegmentDto>();
+            if (segments == null) return result;
+            foreach (var seg in segments)
+            {
+                if (seg == null) continue;
+                if (string.Equals(seg.Type, "face", StringComparison.OrdinalIgnoreCase))
+                {
+                    string rawFace = !string.IsNullOrEmpty(seg.TargetId) ? seg.TargetId : (seg.Text ?? string.Empty);
+                    string emoji = int.TryParse(rawFace, out int fid) ? MapQqFaceToEmoji(fid) : $"[表情:{rawFace}]";
+                    result.Add(new HubSegmentDto { Type = "text", Text = emoji });
+                }
+                else
+                {
+                    result.Add(seg);
+                }
+            }
+            return result;
         }
 
         public Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(string chatId, string? cursor, int limit, CancellationToken ct = default)

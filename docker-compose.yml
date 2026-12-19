@@ -30,5 +30,22 @@ services:
       postgres:
         condition: service_healthy
 
+  wa-adapter:
+    profiles: ["whatsapp"]
+    build:
+      context: ./adapters/wa-adapter
+      dockerfile: Dockerfile
+    environment:
+      ANNAHUB_INTERNAL_WS: "ws://annahub:8080/internal/adapter"
+      ANNAHUB_HTTP_BASE: "http://annahub:8080"
+      ANNAHUB_ADAPTER_TOKEN: "${ANNAHUB_ADAPTER_TOKEN:-}"
+      WA_SESSION_DB: "/data/whatsapp/session.db"
+    volumes:
+      - wa_data:/data/whatsapp
+    depends_on:
+      - annahub
+    restart: unless-stopped
+
 volumes:
   pgdata:
+  wa_data:

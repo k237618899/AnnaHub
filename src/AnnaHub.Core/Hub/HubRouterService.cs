@@ -589,6 +589,32 @@ namespace AnnaHub.Core.Hub
                     await _repository.UpsertChatAsync(chat, ct).ConfigureAwait(false);
                 }
             }
+            else if (e.Event == "contacts.synced" && e.Data is JArray contactsArr)
+            {
+                var contacts = contactsArr.ToObject<List<HubContactDto>>();
+                if (contacts != null && contacts.Count > 0)
+                {
+                    foreach (var c in contacts)
+                    {
+                        if (string.IsNullOrEmpty(c.Platform)) c.Platform = e.Platform;
+                    }
+                    await _repository.UpsertContactsAsync(e.Platform, contacts, ct).ConfigureAwait(false);
+                }
+                return;
+            }
+            else if (e.Event == "groups.synced" && e.Data is JArray groupsArr)
+            {
+                var groups = groupsArr.ToObject<List<HubGroupDto>>();
+                if (groups != null && groups.Count > 0)
+                {
+                    foreach (var g in groups)
+                    {
+                        if (string.IsNullOrEmpty(g.Platform)) g.Platform = e.Platform;
+                    }
+                    await _repository.UpsertGroupsAsync(e.Platform, groups, ct).ConfigureAwait(false);
+                }
+                return;
+            }
 
             await BroadcastEventAsync(new HubEvent
             {

@@ -487,7 +487,7 @@
             <div>
               <label class="field-label" for="waSidecarUrl">Sidecar Endpoint (optional)</label>
               <input id="waSidecarUrl" type="text" placeholder="ws://127.0.0.1:5201" oninput="syncFormToJson()" />
-              <div class="field-hint">WhatsApp connects via AnnaHub sidecar (/internal/adapter).</div>
+              <div class="field-hint">Start the Go whatsmeow sidecar with <code>docker compose --profile whatsapp up -d --build</code>, then click <b>QR</b> on the WhatsApp card above to scan.</div>
             </div>
             <div>
               <label class="field-label" for="waSessionDir">Session Path</label>
@@ -857,13 +857,45 @@
       }
     }
 
+    const qrPollTimers = {};
     async function showQr(platform) {
       try {
         const data = await api('/qr/' + encodeURIComponent(platform));
         const el = document.getElementById('qr-' + platform);
-        if (el) {
-          el.classList.remove('hidden');
-          el.textContent = data.qrCodeData ? ('QR: ' + data.qrCodeData) : ('Status: ' + data.status + ' (no QR required)');
+        if (!el) return;
+        el.classList.remove('hidden');
+        if (data.qrCodeData && data.qrCodeData.startsWith('data:image/')) {
+          el.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+            <img src="${data.qrCodeData}" alt="${esc(platform)} QR" style="width:240px;height:240px;background:#fff;padding:10px;border-radius:10px;" />
+            <div class="muted" style="font-size:0.8rem;">Scan with your ${esc(platform.toUpperCase())} app (status: ${esc(data.status)})</div>
+          </div>`;
+          if (!qrPollTimers[platform]) {
+            qrPollTimers[platform] = setInterval(async () => {
+              const cur = document.getElementById('qr-' + platform);
+              if (!cur || cur.classList.contains('hidden')) {
+                clearInterval(qrPollTimers[platform]);
+                delete qrPollTimers[platform];
+                return;
+              }
+              try {
+                const next = await api('/qr/' + encodeURIComponent(platform));
+                if (next.status === 'Connected') {
+                  clearInterval(qrPollTimers[platform]);
+                  delete qrPollTimers[platform];
+                  cur.innerHTML = '<div style="color:#4ade80;font-weight:600;">Connected!</div>';
+                  await loadAdapters();
+                } else if (next.qrCodeData && next.qrCodeData.startsWith('data:image/')) {
+                  const img = cur.querySelector('img');
+                  if (img && img.src !== next.qrCodeData) img.src = next.qrCodeData;
+                }
+              } catch {}
+            }, 3000);
+          }
+        } else if (data.qrCodeData) {
+          el.textContent = 'QR: ' + data.qrCodeData;
+        } else {
+          if (qrPollTimers[platform]) { clearInterval(qrPollTimers[platform]); delete qrPollTimers[platform]; }
+          el.textContent = 'Status: ' + data.status + ' (no QR required)';
         }
       } catch (e) {
         showToast('QR fetch failed: ' + e.message, 'err');

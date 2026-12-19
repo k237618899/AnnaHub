@@ -51,10 +51,20 @@ namespace AnnaHub.Core.Hub
                         var evt = obj["payload"]?.ToObject<AdapterEventPayload>() ?? obj.ToObject<AdapterEventPayload>();
                         if (evt != null)
                         {
+                            string eventName = evt.Event ?? string.Empty;
+                            if (proxy != null && string.Equals(eventName, "platform.status", StringComparison.OrdinalIgnoreCase) && evt.Data != null)
+                            {
+                                proxy.UpdateStatus(
+                                    evt.Data.Value<string>("status"),
+                                    evt.Data.Value<string>("qr_code") ?? evt.Data.Value<string>("qr_data"),
+                                    evt.Data.Value<string>("self_id"),
+                                    evt.Data.Value<string>("self_name"));
+                            }
+
                             await _router.HandleAdapterEventAsync(new HubAdapterEvent
                             {
                                 Platform = evt.Platform ?? proxy?.Platform ?? string.Empty,
-                                Event = evt.Event ?? string.Empty,
+                                Event = eventName,
                                 Timestamp = evt.Timestamp,
                                 Data = evt.Data
                             }, ct).ConfigureAwait(false);
@@ -108,6 +118,10 @@ namespace AnnaHub.Core.Hub
             private readonly WebSocket _socket;
             private readonly ConcurrentDictionary<string, TaskCompletionSource<HubResponse>> _pendingCalls;
             private readonly SemaphoreSlim _sendLock = new(1, 1);
+            private AdapterStatus _status = AdapterStatus.Connected;
+            private string? _qrCodeData;
+            private string? _selfId;
+            private string? _selfDisplayName;
 
             public SidecarProxyAdapter(
                 AdapterRegisterPayload reg,
@@ -116,8 +130,8 @@ namespace AnnaHub.Core.Hub
             {
                 Platform = reg.Platform;
                 DisplayName = reg.DisplayName ?? reg.Platform;
-                SelfId = reg.SelfId;
-                SelfDisplayName = reg.SelfName;
+                _selfId = reg.SelfId;
+                _selfDisplayName = reg.SelfName;
                 Capabilities = reg.Capabilities ?? new HubCapabilities();
                 _socket = socket;
                 _pendingCalls = pendingCalls;
@@ -125,11 +139,29 @@ namespace AnnaHub.Core.Hub
 
             public string Platform { get; }
             public string DisplayName { get; }
-            public string? SelfId { get; }
-            public string? SelfDisplayName { get; }
+            public string? SelfId => _selfId;
+            public string? SelfDisplayName => _selfDisplayName;
             public HubCapabilities Capabilities { get; }
-            public AdapterStatus Status => _socket.State == WebSocketState.Open ? AdapterStatus.Connected : AdapterStatus.Disconnected;
-            public string? QrCodeData => null;
+            public AdapterStatus Status => _socket.State == WebSocketState.Open ? _status : AdapterStatus.Disconnected;
+            public string? QrCodeData => _qrCodeData;
+
+            public void UpdateStatus(string? statusText, string? qrCodeData, string? selfId, string? selfName)
+            {
+                if (!string.IsNullOrWhiteSpace(statusText) && Enum.TryParse<AdapterStatus>(statusText.Replace("_", string.Empty), ignoreCase: true, out var parsed))
+                {
+                    _status = parsed;
+                    if (parsed == AdapterStatus.Connected)
+                    {
+                        _qrCodeData = null;
+                    }
+                }
+                if (qrCodeData != null)
+                {
+                    _qrCodeData = string.IsNullOrWhiteSpace(qrCodeData) ? null : qrCodeData;
+                }
+                if (!string.IsNullOrWhiteSpace(selfId)) _selfId = selfId;
+                if (!string.IsNullOrWhiteSpace(selfName)) _selfDisplayName = selfName;
+            }
 
             public event EventHandler<HubAdapterEvent>? EventReceived;
 

@@ -60,6 +60,20 @@ namespace AnnaHub.Tests
         }
 
         [Fact]
+        public void NormalizeOutgoingSegmentsForEcho_ConvertsFaceToEmojiText()
+        {
+            var normalized = TeamsHubAdapter.NormalizeOutgoingSegmentsForEcho(new List<HubSegmentDto>
+            {
+                new() { Type = "text", Text = "ok " },
+                new() { Type = "face", TargetId = "76" }
+            });
+
+            Assert.Equal(2, normalized.Count);
+            Assert.Equal("text", normalized[1].Type);
+            Assert.Equal("👍", normalized[1].Text);
+        }
+
+        [Fact]
         public async Task MediaProxyService_UploadAndTokenValidationRoundtrip()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "annahub-media-test-" + Guid.NewGuid().ToString("N"));
