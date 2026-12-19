@@ -292,7 +292,8 @@ namespace AnnaHub.Server.Endpoints
                 {
                     string wsUrl = root.TryGetProperty("wsUrl", out var u) ? u.GetString() ?? "ws://127.0.0.1:3001" : "ws://127.0.0.1:3001";
                     string? token = root.TryGetProperty("accessToken", out var t) ? t.GetString() : null;
-                    return new OneBot11HubAdapter(wsUrl, token, repository);
+                    string cursorMode = root.TryGetProperty("historyCursorMode", out var cm) ? cm.GetString() ?? "auto" : "auto";
+                    return new OneBot11HubAdapter(wsUrl, token, repository, cursorMode);
                 }
                 case "teams":
                 {

@@ -20,6 +20,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private readonly string _wsUrl;
         private readonly string? _accessToken;
         private readonly IHubRepository _repository;
+        private readonly string _historyCursorMode;
         private readonly HttpClient _httpClient = new();
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JObject>> _pendingApi = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _contactNames = new(StringComparer.Ordinal);
@@ -29,12 +30,16 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private ClientWebSocket? _ws;
         private CancellationTokenSource? _cts;
         private Task? _receiveTask;
+        private volatile string? _preferredIdCursorField;
 
-        public OneBot11HubAdapter(string wsUrl, string? accessToken, IHubRepository repository)
+        public OneBot11HubAdapter(string wsUrl, string? accessToken, IHubRepository repository, string historyCursorMode = "auto")
         {
             _wsUrl = wsUrl ?? throw new ArgumentNullException(nameof(wsUrl));
             _accessToken = accessToken;
             _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+            _historyCursorMode = string.IsNullOrWhiteSpace(historyCursorMode)
+                ? "auto"
+                : historyCursorMode.Trim().ToLowerInvariant();
         }
 
         public string Platform => HubPlatforms.Qq;
@@ -245,40 +250,117 @@ namespace AnnaHub.Core.Adapters.OneBot11
         {
             var (isGroup, nativeId) = ParseChatId(chatId);
             string action = isGroup ? "get_group_msg_history" : "get_friend_msg_history";
-            var args = new JObject
-            {
-                [isGroup ? "group_id" : "user_id"] = long.TryParse(nativeId, out long numId) ? numId : nativeId,
-                ["count"] = limit
-            };
+            object targetPeer = long.TryParse(nativeId, out long numId) ? numId : nativeId;
+
+            bool hasCursorVal = false;
+            bool isExplicitId = false;
+            long cursorNumVal = 0;
+            long cursorHintTs = 0;
 
             if (!string.IsNullOrEmpty(cursor))
             {
                 string rawCursor = cursor.Trim();
                 if (rawCursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase))
                 {
+                    isExplicitId = true;
                     rawCursor = rawCursor.Substring(3);
                 }
                 else if (rawCursor.StartsWith("seq:", StringComparison.OrdinalIgnoreCase))
                 {
                     rawCursor = rawCursor.Substring(4);
                 }
-                else if (PgHubRepository.TryDecodeMsgCursor(rawCursor, out _, out string decodedMsgId))
+                else if (PgHubRepository.TryDecodeMsgCursor(rawCursor, out long decodedTs, out string decodedMsgId))
                 {
+                    isExplicitId = true;
+                    cursorHintTs = decodedTs;
                     rawCursor = decodedMsgId;
                 }
 
                 string cleanCursor = StripPrefix(rawCursor);
-                if (!string.IsNullOrEmpty(cleanCursor))
+                if (!string.IsNullOrEmpty(cleanCursor) && long.TryParse(cleanCursor, out long parsedVal) && parsedVal != 0)
                 {
-                    // Match AnnaMessagerNext OneBot11Backend: pass message_seq for both seq: and id: cursors (LLOneBot/NapCat compatible).
-                    if (long.TryParse(cleanCursor, out long parsedVal) && parsedVal != 0)
-                    {
-                        args["message_seq"] = parsedVal;
-                    }
+                    cursorNumVal = parsedVal;
+                    hasCursorVal = true;
                 }
             }
 
+            if (!hasCursorVal)
+            {
+                return await FetchHistoryOnceAsync(action, isGroup, targetPeer, limit, null, null, cursor, cursorHintTs, ct).ConfigureAwait(false);
+            }
+
+            string primaryField;
+            string? fallbackField = null;
+            if (_historyCursorMode == "id")
+            {
+                primaryField = "message_id";
+            }
+            else if (_historyCursorMode == "seq")
+            {
+                primaryField = "message_seq";
+            }
+            else if (isExplicitId)
+            {
+                primaryField = _preferredIdCursorField ?? "message_seq";
+                fallbackField = primaryField == "message_seq" ? "message_id" : "message_seq";
+            }
+            else
+            {
+                primaryField = "message_seq";
+                fallbackField = "message_id";
+            }
+
+            var page = await FetchHistoryOnceAsync(action, isGroup, targetPeer, limit, primaryField, cursorNumVal, cursor, cursorHintTs, ct).ConfigureAwait(false);
+            if (fallbackField != null && !page.HasMore)
+            {
+                var retryPage = await FetchHistoryOnceAsync(action, isGroup, targetPeer, limit, fallbackField, cursorNumVal, cursor, cursorHintTs, ct).ConfigureAwait(false);
+                if (retryPage.HasMore && retryPage.Items != null && retryPage.Items.Count > 0)
+                {
+                    if (isExplicitId)
+                    {
+                        _preferredIdCursorField = fallbackField;
+                    }
+                    Console.WriteLine($"[OneBot11] history cursor fallback succeeded using {fallbackField}");
+                    return retryPage;
+                }
+            }
+
+            return page;
+        }
+
+        private async Task<HubPageResult<HubMessageDto>> FetchHistoryOnceAsync(
+            string action,
+            bool isGroup,
+            object targetPeer,
+            int limit,
+            string? cursorField,
+            long? cursorVal,
+            string? originalCursor,
+            long cursorHintTs,
+            CancellationToken ct)
+        {
+            var args = new JObject
+            {
+                [isGroup ? "group_id" : "user_id"] = JToken.FromObject(targetPeer),
+                ["count"] = limit
+            };
+            if (!string.IsNullOrEmpty(cursorField) && cursorVal.HasValue)
+            {
+                args[cursorField] = cursorVal.Value;
+            }
+
             var resp = await CallApiAsync(action, args, ct).ConfigureAwait(false);
+            int? retcode = resp.Value<int?>("retcode");
+            if (retcode.HasValue && retcode.Value != 0)
+            {
+                return new HubPageResult<HubMessageDto>
+                {
+                    Items = new List<HubMessageDto>(),
+                    HasMore = false,
+                    NextCursor = null
+                };
+            }
+
             var list = new List<HubMessageDto>();
             long earliestTime = long.MaxValue;
             long earliestSeqNum = 0;
@@ -290,7 +372,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 foreach (var item in messages)
                 {
                     if (item is not JObject obj) continue;
-                    var mapped = MapOneBotMessage(obj, chatId);
+                    var mapped = MapOneBotMessage(obj, isGroup ? $"qq:group:{targetPeer}" : $"qq:private:{targetPeer}");
                     list.Add(mapped);
 
                     long? rawMsgSeq = obj.Value<long?>("message_seq") ?? obj.Value<long?>("real_seq");
@@ -317,7 +399,12 @@ namespace AnnaHub.Core.Adapters.OneBot11
             }
 
             bool cursorMoved = !string.IsNullOrEmpty(earliestCursor) &&
-                !string.Equals(earliestCursor, cursor, StringComparison.Ordinal);
+                !string.Equals(earliestCursor, originalCursor, StringComparison.Ordinal);
+            if (cursorMoved && cursorHintTs > 0 && earliestTime >= cursorHintTs)
+            {
+                // Backend returned the same or newer page instead of advancing older.
+                cursorMoved = false;
+            }
 
             return new HubPageResult<HubMessageDto>
             {
