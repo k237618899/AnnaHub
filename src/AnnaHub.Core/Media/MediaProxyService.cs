@@ -369,7 +369,7 @@ namespace AnnaHub.Core.Media
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    string nvencArgs = $"-y -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v h264_nvenc -preset p4 -rc vbr -cq 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpGpu}\"";
+                    string nvencArgs = $"-y -hwaccel cuda -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v h264_nvenc -preset p3 -rc vbr -cq 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpGpu}\"";
                     var (ok, stderr) = await TryRunFfmpegAsync(nvencArgs, timeout, ct).ConfigureAwait(false);
                     sw.Stop();
                     if (ok && IsNonEmptyFile(tmpGpu))
