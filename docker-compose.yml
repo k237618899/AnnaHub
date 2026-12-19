@@ -24,6 +24,8 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=annahub;Username=annahub;Password=annahub_dev_password"
+    volumes:
+      - /root/.config/rclone:/root/.config/rclone
     depends_on:
       postgres:
         condition: service_healthy

@@ -18,8 +18,10 @@ namespace AnnaHub.Core.Adapters.Teams
 {
     public sealed class TeamsHubAdapter : IPlatformAdapter
     {
-        private static readonly Regex EmojiTagRegex = new(@"<emoji[^>]*?(?:alt=""([^""]*)""|title=""([^""]*)"")[^>]*?>.*?</emoji>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex EmojiTagRegex = new(@"<emoji[^>]*?(?:alt=""([^""]*)""|title=""([^""]*)"")[^>]*?>.*?</emoji>|<emoji[^>]*?(?:alt=""([^""]*)""|title=""([^""]*)"")[^>]*?/?>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
         private static readonly Regex ImgTagRegex = new(@"<img[^>]*?(?:alt=""([^""]*)""|src=""([^""]*)"")[^>]*?/?>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        private static readonly Regex BrTagRegex = new(@"<br\s*/?>|</p\s*>", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        private static readonly Regex SafeFileNameRegex = new(@"[^A-Za-z0-9._-]", RegexOptions.Compiled);
         private static readonly Regex HtmlTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
         private static readonly Regex OneOnOneChatRegex = new(@"^19:([0-9a-fA-F-]{36})_([0-9a-fA-F-]{36})@unq\.gbl\.spaces$", RegexOptions.Compiled);
 
@@ -50,6 +52,12 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly string _bridgeRoot;
         private readonly bool _useRclone;
         private readonly IHubRepository _repository;
+        private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _chatTitles = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _seenMessageKeys = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _selfNames = new(StringComparer.OrdinalIgnoreCase);
+        private readonly SemaphoreSlim _pollLock = new(1, 1);
+        private bool _initialized;
         private CancellationTokenSource? _cts;
         private Task? _pollTask;
 
@@ -85,6 +93,7 @@ namespace AnnaHub.Core.Adapters.Teams
             if (Status == AdapterStatus.Connected) return Task.CompletedTask;
             Status = AdapterStatus.Connected;
             _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            EmitStatus();
             _pollTask = Task.Run(() => PollLoopAsync(_cts.Token), _cts.Token);
             return Task.CompletedTask;
         }
@@ -93,7 +102,23 @@ namespace AnnaHub.Core.Adapters.Teams
         {
             Status = AdapterStatus.Disconnected;
             _cts?.Cancel();
+            EmitStatus();
             return Task.CompletedTask;
+        }
+
+        private void EmitStatus()
+        {
+            EventReceived?.Invoke(this, new HubAdapterEvent
+            {
+                Platform = Platform,
+                Event = "platform.status",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Data = new JObject
+                {
+                    ["platform"] = Platform,
+                    ["status"] = Status.ToString().ToLowerInvariant()
+                }
+            });
         }
 
         public async Task<HubMessageDto> SendMessageAsync(
@@ -106,17 +131,20 @@ namespace AnnaHub.Core.Adapters.Teams
             string nativeChatId = StripPrefix(chatId);
             string msgId = clientMsgId ?? $"teams:outbox:{Guid.NewGuid():N}";
             var graphBody = BuildGraphBody(segments);
+            string plainText = string.Concat(segments.Where(s => s.Type == "text").Select(s => s.Text ?? string.Empty));
 
             var outboxItem = new JObject
             {
                 ["chatId"] = nativeChatId,
                 ["clientMsgId"] = msgId,
+                ["text"] = plainText,
                 ["graphBody"] = graphBody,
                 ["createdAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
 
-            string fileName = $"{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}_{Guid.NewGuid():N}.json";
-            string json = outboxItem.ToString(Formatting.Indented);
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            string fileName = $"msg_{nowMs}_{Guid.NewGuid().ToString("N").Substring(0, 6)}.json";
+            string json = outboxItem.ToString(Formatting.None);
             await WriteBridgeFileAsync("outbox", fileName, json, ct).ConfigureAwait(false);
 
             return new HubMessageDto
@@ -146,7 +174,7 @@ namespace AnnaHub.Core.Adapters.Teams
             => Task.FromResult(false);
 
         public Task SyncDirectoryAsync(CancellationToken ct = default)
-            => Task.CompletedTask;
+            => PollOnceAsync(ct);
 
         public static JToken DecodeBomJson(string raw)
         {
@@ -189,15 +217,16 @@ namespace AnnaHub.Core.Adapters.Teams
             {
                 string s = EmojiTagRegex.Replace(htmlContent, m =>
                 {
-                    string alt = m.Groups[1].Value;
-                    string title = m.Groups[2].Value;
-                    return !string.IsNullOrEmpty(alt) ? alt : (!string.IsNullOrEmpty(title) ? title : string.Empty);
+                    string alt = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value : m.Groups[3].Value;
+                    string title = !string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[4].Value;
+                    return !string.IsNullOrEmpty(alt) ? alt : (!string.IsNullOrEmpty(title) ? $"[{title}]" : "[表情]");
                 });
                 s = ImgTagRegex.Replace(s, m =>
                 {
                     string alt = m.Groups[1].Value;
                     return !string.IsNullOrEmpty(alt) ? alt : "[image]";
                 });
+                s = BrTagRegex.Replace(s, "\n");
                 s = HtmlTagRegex.Replace(s, string.Empty);
                 s = WebUtility.HtmlDecode(s).Trim();
                 if (!string.IsNullOrEmpty(s)) sb.Append(s);
@@ -272,6 +301,19 @@ namespace AnnaHub.Core.Adapters.Teams
             {
                 try
                 {
+                    await PollOnceAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Teams] poll error: {ex.Message}");
+                }
+
+                try
+                {
                     await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
@@ -279,6 +321,392 @@ namespace AnnaHub.Core.Adapters.Teams
                     break;
                 }
             }
+        }
+
+        public async Task PollOnceAsync(CancellationToken ct = default)
+        {
+            if (!await _pollLock.WaitAsync(0, ct).ConfigureAwait(false))
+            {
+                return;
+            }
+
+            try
+            {
+                string? rawChats = await ReadBridgeTextAsync("chats.json", ct).ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(rawChats))
+                {
+                    return;
+                }
+
+                JToken parsedChats;
+                try
+                {
+                    parsedChats = DecodeBomJson(rawChats);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine($"[Teams] failed parsing chats.json: {ex.Message}");
+                    return;
+                }
+
+                JArray? chatList = parsedChats is JObject obj ? obj["value"] as JArray : parsedChats as JArray;
+                if (chatList == null || chatList.Count == 0)
+                {
+                    return;
+                }
+
+                if (string.IsNullOrEmpty(SelfId))
+                {
+                    string? detected = DetectSelfAadFromChatIds(chatList.Select(c => c["id"]?.ToString() ?? string.Empty));
+                    if (!string.IsNullOrEmpty(detected))
+                    {
+                        SelfId = $"teams:{detected}";
+                        Console.WriteLine($"[Teams] auto-detected self AAD id: {detected}");
+                    }
+                }
+
+                var modtimes = await ListBridgeModtimesAsync("msgs", ct).ConfigureAwait(false);
+                var contacts = new List<HubContactDto>();
+                var groups = new List<HubGroupDto>();
+                int newMsgCount = 0;
+
+                foreach (var token in chatList)
+                {
+                    if (token is not JObject c) continue;
+                    string? nativeChatId = c["id"]?.ToString();
+                    if (string.IsNullOrWhiteSpace(nativeChatId)) continue;
+
+                    string chatId = $"teams:{nativeChatId}";
+                    string chatTypeRaw = c["chatType"]?.ToString() ?? "group";
+                    bool isOneOnOne = string.Equals(chatTypeRaw, "oneOnOne", StringComparison.OrdinalIgnoreCase);
+                    string topic = (c["topic"]?.ToString() ?? string.Empty).Trim();
+
+                    var previewObj = c["lastMessagePreview"] as JObject;
+                    var previewUser = previewObj?["from"]?["user"] as JObject;
+                    string previewName = previewUser?["displayName"]?.ToString() ?? string.Empty;
+
+                    if (!string.IsNullOrEmpty(topic))
+                    {
+                        _chatTitles[chatId] = topic;
+                    }
+                    else if (isOneOnOne && !string.IsNullOrEmpty(previewName) && !IsSelfUser(previewUser))
+                    {
+                        _chatTitles[chatId] = previewName;
+                    }
+                    else if (!_chatTitles.ContainsKey(chatId))
+                    {
+                        _chatTitles[chatId] = $"Teams {chatTypeRaw}";
+                    }
+
+                    var msgs = new List<JObject>();
+                    string fname = SafeChatFileName(nativeChatId);
+                    bool unchangedFile = false;
+                    if (modtimes.TryGetValue(fname, out string? remoteMod))
+                    {
+                        if (!string.IsNullOrEmpty(remoteMod) &&
+                            _msgModtimes.TryGetValue(fname, out string? cachedMod) &&
+                            cachedMod == remoteMod &&
+                            _initialized)
+                        {
+                            unchangedFile = true;
+                        }
+                        else
+                        {
+                            string? rawMsgs = await ReadBridgeTextAsync($"msgs/{fname}", ct).ConfigureAwait(false);
+                            if (!string.IsNullOrWhiteSpace(rawMsgs))
+                            {
+                                try
+                                {
+                                    var mtoken = DecodeBomJson(rawMsgs);
+                                    var marr = mtoken is JObject mobj ? mobj["value"] as JArray : mtoken as JArray;
+                                    if (marr != null)
+                                    {
+                                        foreach (var mi in marr)
+                                        {
+                                            if (mi is JObject mo) msgs.Add(mo);
+                                        }
+                                        if (!string.IsNullOrEmpty(remoteMod))
+                                        {
+                                            _msgModtimes[fname] = remoteMod;
+                                        }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
+                    }
+
+                    if (!unchangedFile && msgs.Count == 0 && previewObj != null && !string.IsNullOrEmpty(previewObj["id"]?.ToString()))
+                    {
+                        msgs.Add(previewObj);
+                    }
+
+                    var sortedMsgs = msgs
+                        .OrderBy(m => m["createdDateTime"]?.ToString() ?? string.Empty, StringComparer.Ordinal)
+                        .ToList();
+
+                    if (isOneOnOne && (_chatTitles[chatId].StartsWith("Teams ", StringComparison.Ordinal) || _selfNames.Contains(_chatTitles[chatId])))
+                    {
+                        for (int i = sortedMsgs.Count - 1; i >= 0; i--)
+                        {
+                            var u = sortedMsgs[i]["from"]?["user"] as JObject;
+                            string dn = u?["displayName"]?.ToString() ?? string.Empty;
+                            if (!string.IsNullOrEmpty(dn) && !IsSelfUser(u))
+                            {
+                                _chatTitles[chatId] = dn;
+                                break;
+                            }
+                        }
+                    }
+
+                    string title = _chatTitles[chatId];
+                    HubMessageDto? latestMsg = null;
+
+                    foreach (var mo in sortedMsgs)
+                    {
+                        string rawMid = mo["id"]?.ToString() ?? string.Empty;
+                        if (string.IsNullOrEmpty(rawMid)) continue;
+
+                        var user = mo["from"]?["user"] as JObject;
+                        string senderName = user?["displayName"]?.ToString() ?? "Teams User";
+                        string senderAad = user?["id"]?.ToString() ?? senderName;
+                        bool isSelf = IsSelfUser(user);
+                        if (isSelf && !string.IsNullOrWhiteSpace(senderName))
+                        {
+                            _selfNames.Add(senderName);
+                            if (string.IsNullOrEmpty(SelfDisplayName)) SelfDisplayName = senderName;
+                        }
+
+                        string bodyHtml = mo["body"]?["content"]?.ToString() ?? string.Empty;
+                        string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
+                        if (string.IsNullOrWhiteSpace(text)) text = "[Empty]";
+                        long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
+
+                        var dto = new HubMessageDto
+                        {
+                            Platform = Platform,
+                            ChatId = chatId,
+                            MessageId = $"teams:{rawMid}",
+                            SenderId = $"teams:{senderAad}",
+                            SenderName = senderName,
+                            SenderAvatarUrl = string.Empty,
+                            Timestamp = tsMs,
+                            IsOutgoing = isSelf,
+                            Segments = new List<HubSegmentDto> { new() { Type = "text", Text = text } }
+                        };
+
+                        if (latestMsg == null || dto.Timestamp >= latestMsg.Timestamp)
+                        {
+                            latestMsg = dto;
+                        }
+
+                        string seenKey = $"{nativeChatId}:{rawMid}";
+                        if (_seenMessageKeys.Add(seenKey))
+                        {
+                            await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
+                            if (_initialized)
+                            {
+                                EventReceived?.Invoke(this, new HubAdapterEvent
+                                {
+                                    Platform = Platform,
+                                    Event = "message.created",
+                                    Timestamp = dto.Timestamp,
+                                    Data = JToken.FromObject(dto)
+                                });
+                                newMsgCount++;
+                            }
+                        }
+                    }
+
+                    if (latestMsg != null)
+                    {
+                        string preview = latestMsg.Segments.FirstOrDefault()?.Text ?? string.Empty;
+                        if (!isOneOnOne && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(latestMsg.SenderName))
+                        {
+                            preview = $"{latestMsg.SenderName}: {preview}";
+                        }
+
+                        var chatDto = new HubChatDto
+                        {
+                            Platform = Platform,
+                            ChatId = chatId,
+                            ChatType = isOneOnOne ? "private" : "group",
+                            Title = title,
+                            AvatarUrl = string.Empty,
+                            LastMessageId = latestMsg.MessageId,
+                            LastMessagePreview = preview,
+                            LastMessageTime = latestMsg.Timestamp
+                        };
+                        await _repository.UpsertChatAsync(chatDto, ct).ConfigureAwait(false);
+                        if (_initialized)
+                        {
+                            EventReceived?.Invoke(this, new HubAdapterEvent
+                            {
+                                Platform = Platform,
+                                Event = "chat.updated",
+                                Timestamp = latestMsg.Timestamp,
+                                Data = JToken.FromObject(chatDto)
+                            });
+                        }
+                    }
+
+                    if (isOneOnOne)
+                    {
+                        contacts.Add(new HubContactDto
+                        {
+                            Platform = Platform,
+                            UserId = chatId,
+                            DisplayName = title,
+                            CategoryName = "MS-Teams",
+                            CategoryOrder = 999
+                        });
+                    }
+                    else
+                    {
+                        groups.Add(new HubGroupDto
+                        {
+                            Platform = Platform,
+                            GroupId = chatId,
+                            Name = title
+                        });
+                    }
+                }
+
+                if (contacts.Count > 0) await _repository.UpsertContactsAsync(Platform, contacts, ct).ConfigureAwait(false);
+                if (groups.Count > 0) await _repository.UpsertGroupsAsync(Platform, groups, ct).ConfigureAwait(false);
+
+                if (!_initialized)
+                {
+                    _initialized = true;
+                    Console.WriteLine($"[Teams] initial sync complete: {chatList.Count} chats ({contacts.Count} 1:1, {groups.Count} groups)");
+                }
+                else if (newMsgCount > 0)
+                {
+                    Console.WriteLine($"[Teams] synced {newMsgCount} new messages");
+                }
+            }
+            finally
+            {
+                _pollLock.Release();
+            }
+        }
+
+        private bool IsSelfUser(JObject? userObj)
+        {
+            if (userObj == null) return false;
+            string aad = (userObj["id"]?.ToString() ?? string.Empty).Trim();
+            string name = (userObj["displayName"]?.ToString() ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(SelfId) &&
+                string.Equals(StripPrefix(SelfId), aad, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrEmpty(name) && _selfNames.Contains(name))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static string SafeChatFileName(string chatId)
+            => SafeFileNameRegex.Replace(chatId, "_") + ".json";
+
+        private static long ParseIsoMs(string? iso)
+        {
+            if (!string.IsNullOrWhiteSpace(iso) &&
+                DateTimeOffset.TryParse(iso, null, System.Globalization.DateTimeStyles.RoundtripKind, out var dto))
+            {
+                return dto.ToUnixTimeMilliseconds();
+            }
+            return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+
+        private async Task<string?> ReadBridgeTextAsync(string relPath, CancellationToken ct)
+        {
+            if (!_useRclone)
+            {
+                string path = Path.Combine(_bridgeRoot, relPath.Replace('/', Path.DirectorySeparatorChar));
+                if (!File.Exists(path)) return null;
+                return await File.ReadAllTextAsync(path, Encoding.UTF8, ct).ConfigureAwait(false);
+            }
+
+            string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{relPath.TrimStart('/')}";
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "rclone",
+                ArgumentList = { "--disable-http2", "cat", remoteTarget },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                UseShellExecute = false
+            });
+            if (proc == null) return null;
+
+            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+            string stderr = await proc.StandardError.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (proc.ExitCode != 0)
+            {
+                if (!string.IsNullOrWhiteSpace(stderr))
+                {
+                    Console.WriteLine($"[Teams] rclone cat failed ({remoteTarget}): {stderr.Trim()}");
+                }
+                return null;
+            }
+            return stdout;
+        }
+
+        private async Task<Dictionary<string, string>> ListBridgeModtimesAsync(string relDir, CancellationToken ct)
+        {
+            var result = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (!_useRclone)
+            {
+                string dir = Path.Combine(_bridgeRoot, relDir.Replace('/', Path.DirectorySeparatorChar));
+                if (!Directory.Exists(dir)) return result;
+                foreach (var file in Directory.GetFiles(dir))
+                {
+                    result[Path.GetFileName(file)] = File.GetLastWriteTimeUtc(file).Ticks.ToString();
+                }
+                return result;
+            }
+
+            string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{relDir.Trim('/')}";
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "rclone",
+                ArgumentList = { "--disable-http2", "lsf", "--files-only", "--format", "pt", "--separator", "|", remoteTarget },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                UseShellExecute = false
+            });
+            if (proc == null) return result;
+
+            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            if (proc.ExitCode != 0) return result;
+
+            foreach (var line in stdout.Split('\n'))
+            {
+                string trimmed = line.Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                int pipe = trimmed.IndexOf('|');
+                if (pipe > 0)
+                {
+                    result[trimmed.Substring(0, pipe).Trim()] = trimmed.Substring(pipe + 1).Trim();
+                }
+                else
+                {
+                    result[trimmed] = string.Empty;
+                }
+            }
+            return result;
         }
 
         private async Task WriteBridgeFileAsync(string subDir, string fileName, string content, CancellationToken ct)
@@ -296,16 +724,24 @@ namespace AnnaHub.Core.Adapters.Teams
             {
                 await File.WriteAllTextAsync(tempFile, content, Encoding.UTF8, ct).ConfigureAwait(false);
                 string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{subDir}/{fileName}";
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+
                 using var proc = Process.Start(new ProcessStartInfo
                 {
                     FileName = "rclone",
-                    ArgumentList = { "copyto", tempFile, remoteTarget },
+                    ArgumentList = { "--disable-http2", "copyto", tempFile, remoteTarget },
                     RedirectStandardError = true,
                     UseShellExecute = false
                 });
                 if (proc != null)
                 {
-                    await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    string stderr = await proc.StandardError.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+                    await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                    if (proc.ExitCode != 0 && !string.IsNullOrWhiteSpace(stderr))
+                    {
+                        Console.WriteLine($"[Teams] rclone copyto failed ({remoteTarget}): {stderr.Trim()}");
+                    }
                 }
             }
             finally
