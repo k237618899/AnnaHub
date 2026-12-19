@@ -162,6 +162,46 @@ namespace AnnaHub.Server.Endpoints
                 return Results.Ok(new { adapters = items });
             });
 
+            group.MapGet("/adapters/{platform}", async (
+                string platform,
+                HttpContext ctx,
+                AdminAuthService auth,
+                IHubRepository repo,
+                SecretBox secretBox,
+                CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                var configs = await repo.GetAdapterConfigsAsync(ct).ConfigureAwait(false);
+                var cfg = configs.FirstOrDefault(c => string.Equals(c.Platform, normalizedPlatform, StringComparison.OrdinalIgnoreCase));
+                if (cfg == null)
+                {
+                    return Results.NotFound(new { error = "Adapter config not found." });
+                }
+
+                string rawJson = "{}";
+                try
+                {
+                    rawJson = secretBox.Decrypt(cfg.ConfigJsonEncrypted);
+                }
+                catch
+                {
+                    rawJson = "{}";
+                }
+
+                using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(rawJson) ? "{}" : rawJson);
+                return Results.Ok(new
+                {
+                    platform = normalizedPlatform,
+                    enabled = cfg.Enabled,
+                    config = doc.RootElement.Clone()
+                });
+            });
+
             group.MapPut("/adapters/{platform}", async (
                 string platform,
                 AdapterUpsertRequest req,

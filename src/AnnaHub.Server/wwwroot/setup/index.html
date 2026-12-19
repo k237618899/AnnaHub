@@ -1,180 +1,564 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-Hant">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AnnaHub Setup</title>
+  <title>AnnaHub Admin Console</title>
   <style>
     :root {
-      --bg: #0f0d17;
-      --surface: #181426;
-      --surface-2: #221c35;
-      --border: #332a4f;
-      --text: #f3effc;
-      --muted: #a69bc2;
+      --bg: #0c0a14;
+      --surface: rgba(24, 20, 38, 0.86);
+      --surface-solid: #181426;
+      --surface-2: #221c36;
+      --surface-3: #2b2345;
+      --border: rgba(139, 92, 246, 0.22);
+      --border-strong: rgba(167, 139, 250, 0.42);
+      --text: #f5f2ff;
+      --muted: #a69bc4;
       --accent: #8b5cf6;
+      --accent-2: #6366f1;
       --accent-hover: #a78bfa;
       --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.14);
       --ok: #22c55e;
+      --ok-soft: rgba(34, 197, 94, 0.14);
       --warn: #f59e0b;
+      --warn-soft: rgba(245, 158, 11, 0.14);
+      --radius: 14px;
+      --shadow: 0 18px 50px rgba(0, 0, 0, 0.42);
     }
+
     * { box-sizing: border-box; }
+
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: radial-gradient(circle at top right, #231942 0%, var(--bg) 55%);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      background:
+        radial-gradient(900px 520px at 88% -8%, rgba(99, 102, 241, 0.24), transparent 60%),
+        radial-gradient(760px 480px at 8% 10%, rgba(139, 92, 246, 0.18), transparent 58%),
+        var(--bg);
       color: var(--text);
       min-height: 100vh;
-      padding: 24px;
+      padding: 24px 16px 56px;
     }
-    .container { max-width: 960px; margin: 0 auto; }
-    .header {
+
+    .container { max-width: 1020px; margin: 0 auto; }
+
+    .topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 16px;
       margin-bottom: 24px;
+      flex-wrap: wrap;
     }
-    h1 { margin: 0; font-size: 1.5rem; letter-spacing: 0.02em; }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 1.15rem;
+      box-shadow: 0 8px 24px rgba(139, 92, 246, 0.35);
+    }
+
+    .brand h1 { margin: 0; font-size: 1.35rem; letter-spacing: 0.01em; }
+    .brand p { margin: 2px 0 0; font-size: 0.8rem; color: var(--muted); }
+
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .between { justify-content: space-between; }
+
     .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       font-size: 0.75rem;
-      padding: 4px 10px;
+      font-weight: 600;
+      padding: 5px 11px;
       border-radius: 999px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--muted);
     }
+    .badge.ok { background: var(--ok-soft); border-color: rgba(34, 197, 94, 0.35); color: #86efac; }
+    .badge.warn { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }
+    .badge.err { background: var(--danger-soft); border-color: rgba(239, 68, 68, 0.35); color: #fca5a5; }
+
     .card {
       background: var(--surface);
+      backdrop-filter: blur(14px);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 20px;
-      margin-bottom: 20px;
+      border-radius: var(--radius);
+      padding: 22px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow);
     }
-    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .card-title { margin: 0; font-size: 1.05rem; font-weight: 700; }
+    .card-sub { margin: 4px 0 0; font-size: 0.82rem; color: var(--muted); }
+
+    .login-card {
+      max-width: 460px;
+      margin: 48px auto;
+      padding: 28px;
+    }
+
+    label.field-label {
+      display: block;
+      font-size: 0.8rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    .field-hint {
+      font-size: 0.74rem;
+      color: #8f84ae;
+      margin-top: 5px;
+    }
+
     input, select, textarea {
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--text);
-      border-radius: 8px;
+      border-radius: 10px;
       padding: 10px 12px;
       font-size: 0.9rem;
       width: 100%;
+      transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
     }
-    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; min-height: 84px; }
+
+    input:focus, select:focus, textarea:focus {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.22);
+      background: var(--surface-3);
+    }
+
+    textarea {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.82rem;
+      min-height: 112px;
+      resize: vertical;
+    }
+
     button {
-      background: var(--accent);
-      color: white;
+      background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+      color: #fff;
       border: none;
-      border-radius: 8px;
-      padding: 10px 16px;
-      font-size: 0.9rem;
+      border-radius: 10px;
+      padding: 9px 15px;
+      font-size: 0.86rem;
       font-weight: 600;
       cursor: pointer;
+      transition: transform 0.1s, opacity 0.15s, filter 0.15s;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
-    button:hover { background: var(--accent-hover); }
-    button.secondary { background: var(--surface-2); border: 1px solid var(--border); }
-    button.danger { background: var(--danger); }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .grid {
+    button:hover:not(:disabled) { filter: brightness(1.09); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    button.secondary:hover:not(:disabled) {
+      border-color: var(--border-strong);
+      background: var(--surface-3);
+    }
+    button.danger {
+      background: var(--danger-soft);
+      border: 1px solid rgba(239, 68, 68, 0.36);
+      color: #fca5a5;
+    }
+    button.danger:hover:not(:disabled) {
+      background: var(--danger);
+      color: #fff;
+    }
+    button.sm { padding: 6px 11px; font-size: 0.78rem; border-radius: 8px; }
+
+    .grid-2 {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-      gap: 16px;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
     }
-    .status-dot {
-      display: inline-block;
-      width: 8px;
-      height: 8px;
+
+    .adapters-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+      gap: 14px;
+    }
+
+    .adapter-card {
+      background: rgba(34, 28, 54, 0.75);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      transition: border-color 0.15s;
+    }
+    .adapter-card:hover { border-color: var(--border-strong); }
+
+    .plat-head { display: flex; align-items: center; gap: 10px; }
+    .plat-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 0.76rem;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+    .plat-qq { background: linear-gradient(135deg, #38bdf8, #2563eb); color: #fff; }
+    .plat-teams { background: linear-gradient(135deg, #818cf8, #4f46e5); color: #fff; }
+    .plat-whatsapp { background: linear-gradient(135deg, #4ade80, #16a34a); color: #052e16; }
+    .plat-line { background: linear-gradient(135deg, #34d399, #059669); color: #022c22; }
+    .plat-default { background: var(--surface-3); color: var(--text); }
+
+    .plat-tabs {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+
+    .plat-tab {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      border-radius: 11px;
+      padding: 10px 12px;
+      justify-content: flex-start;
+      font-size: 0.84rem;
+    }
+    .plat-tab.active {
+      background: rgba(139, 92, 246, 0.22);
+      border-color: var(--accent);
+      color: var(--text);
+      box-shadow: 0 0 0 1px rgba(139, 92, 246, 0.35) inset;
+    }
+
+    .switch-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+    .switch-wrap input {
+      appearance: none;
+      width: 40px;
+      height: 22px;
+      border-radius: 999px;
+      background: #352c52;
+      border: 1px solid var(--border);
+      position: relative;
+      padding: 0;
+      cursor: pointer;
+      transition: background 0.16s;
+    }
+    .switch-wrap input::after {
+      content: '';
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      width: 16px;
+      height: 16px;
       border-radius: 50%;
-      margin-right: 6px;
+      background: #fff;
+      transition: transform 0.16s;
+    }
+    .switch-wrap input:checked { background: var(--accent); border-color: var(--accent); }
+    .switch-wrap input:checked::after { transform: translateX(18px); }
+
+    details.advanced {
+      margin-top: 14px;
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+    }
+    details.advanced summary {
+      cursor: pointer;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-weight: 600;
+      user-select: none;
+    }
+    details.advanced summary:hover { color: var(--text); }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
       background: var(--muted);
     }
-    .status-Connected { background: var(--ok); }
-    .status-QrRequired, .status-Connecting { background: var(--warn); }
-    .status-Error { background: var(--danger); }
-    .muted { color: var(--muted); font-size: 0.85rem; }
-    .hidden { display: none; }
+    .dot-Connected { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .dot-QrRequired, .dot-Connecting { background: var(--warn); }
+    .dot-Error { background: var(--danger); }
+
     .qr-box {
       background: #fff;
       color: #111;
-      padding: 12px;
+      padding: 10px 12px;
       border-radius: 8px;
-      margin-top: 12px;
       word-break: break-all;
-      font-family: monospace;
-      font-size: 0.8rem;
+      font-family: ui-monospace, Menlo, monospace;
+      font-size: 0.78rem;
     }
+
+    .muted { color: var(--muted); font-size: 0.84rem; }
+    .hidden { display: none !important; }
+
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #1f1935;
+      border: 1px solid var(--border-strong);
+      color: var(--text);
+      padding: 11px 16px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      box-shadow: var(--shadow);
+      z-index: 100;
+      opacity: 0;
+      transform: translateY(10px);
+      pointer-events: none;
+      transition: opacity 0.2s, transform 0.2s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+    .toast.err { border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+    .toast.ok { border-color: rgba(34, 197, 94, 0.5); color: #bbf7d0; }
   </style>
 </head>
 <body>
   <div class="container">
-    <div class="header">
-      <h1>AnnaHub Admin Setup</h1>
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-icon">A</div>
+        <div>
+          <h1>AnnaHub Console</h1>
+          <p>Multi-IM Aggregator &middot; LAN Admin Setup</p>
+        </div>
+      </div>
       <div class="row">
         <span id="authBadge" class="badge">Checking...</span>
-        <button id="logoutBtn" class="secondary hidden" onclick="logout()">Logout</button>
+        <button id="logoutBtn" class="secondary sm hidden" onclick="logout()">Logout</button>
       </div>
     </div>
 
-    <div id="loginView" class="card hidden">
-      <h2>Admin Sign In</h2>
-      <p class="muted">Sign in with your admin password or a registered Passkey.</p>
-      <div class="row" style="margin-bottom: 12px;">
-        <input id="passwordInput" type="password" placeholder="Admin password" style="max-width: 320px;" />
-        <button onclick="loginPassword()">Sign In</button>
-        <button id="passkeyLoginBtn" class="secondary" onclick="loginPasskey()">Sign In with Passkey</button>
+    <!-- Login View -->
+    <div id="loginView" class="card login-card hidden">
+      <h2 class="card-title" style="font-size:1.2rem;">Admin Sign In</h2>
+      <p class="card-sub" style="margin-bottom:18px;">Enter your admin password or authenticate with a registered Passkey.</p>
+      <div style="margin-bottom:12px;">
+        <label class="field-label" for="passwordInput">Password</label>
+        <input id="passwordInput" type="password" placeholder="Admin password" onkeydown="if(event.key==='Enter')loginPassword()" />
       </div>
-      <div id="loginMsg" class="muted"></div>
+      <div class="row" style="margin-top:14px;">
+        <button onclick="loginPassword()" style="flex:1; justify-content:center;">Sign In</button>
+        <button id="passkeyLoginBtn" class="secondary" onclick="loginPasskey()">Passkey</button>
+      </div>
+      <div id="loginMsg" class="muted" style="margin-top:10px; color:#fca5a5;"></div>
     </div>
 
+    <!-- Authenticated View -->
     <div id="appView" class="hidden">
+      <!-- Configured Adapters -->
       <div class="card">
-        <div class="header" style="margin-bottom: 12px;">
-          <h2 style="margin:0;">Passkeys</h2>
-          <button id="registerPasskeyBtn" onclick="registerPasskey()">Register Passkey</button>
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Configured Adapters</h2>
+            <p class="card-sub">Live status across connected messaging platforms.</p>
+          </div>
+          <button class="secondary sm" onclick="loadAdapters()">Refresh</button>
         </div>
-        <p id="passkeyHint" class="muted"></p>
+        <div id="adaptersList" class="adapters-grid"></div>
       </div>
 
+      <!-- Add / Edit Adapter Form -->
       <div class="card">
-        <h2 style="margin-top:0;">Add / Update Adapter</h2>
-        <div class="grid">
+        <div class="card-header">
           <div>
-            <label class="muted">Platform</label>
-            <select id="platformSelect">
-              <option value="qq">QQ (OneBot 11)</option>
-              <option value="teams">Microsoft Teams</option>
-              <option value="line">LINE (Sidecar)</option>
-              <option value="whatsapp">WhatsApp (Sidecar)</option>
-            </select>
+            <h2 class="card-title" id="formTitle">Add / Update Adapter</h2>
+            <p class="card-sub">Choose a platform and fill in its connection settings.</p>
           </div>
-          <div>
-            <label class="muted">Enabled</label>
-            <select id="enabledSelect">
-              <option value="true">Enabled</option>
-              <option value="false">Disabled</option>
-            </select>
+          <label class="switch-wrap">
+            <input id="enabledToggle" type="checkbox" checked />
+            <span id="enabledLabel">Enabled</span>
+          </label>
+        </div>
+
+        <div class="plat-tabs" id="platTabs">
+          <button type="button" class="plat-tab active" data-platform="qq" onclick="selectPlatform('qq')">
+            <span class="plat-icon plat-qq" style="width:24px;height:24px;font-size:0.65rem;">QQ</span>
+            QQ (OB11)
+          </button>
+          <button type="button" class="plat-tab" data-platform="teams" onclick="selectPlatform('teams')">
+            <span class="plat-icon plat-teams" style="width:24px;height:24px;font-size:0.62rem;">MS</span>
+            Teams
+          </button>
+          <button type="button" class="plat-tab" data-platform="whatsapp" onclick="selectPlatform('whatsapp')">
+            <span class="plat-icon plat-whatsapp" style="width:24px;height:24px;font-size:0.62rem;">WA</span>
+            WhatsApp
+          </button>
+          <button type="button" class="plat-tab" data-platform="line" onclick="selectPlatform('line')">
+            <span class="plat-icon plat-line" style="width:24px;height:24px;font-size:0.62rem;">LN</span>
+            LINE
+          </button>
+        </div>
+
+        <!-- QQ Form -->
+        <div id="form-qq" class="platform-form">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="qqWsUrl">OneBot 11 WebSocket URL</label>
+              <input id="qqWsUrl" type="text" placeholder="ws://10.0.0.10:3001" oninput="syncFormToJson()" />
+              <div class="field-hint">NapCat / LuckyLilliaBot / LLOneBot WS endpoint.</div>
+            </div>
+            <div>
+              <label class="field-label" for="qqToken">Access Token (optional)</label>
+              <input id="qqToken" type="password" placeholder="Leave blank if not required" oninput="syncFormToJson()" />
+              <div class="field-hint">Sent as Authorization: Bearer &lt;token&gt;.</div>
+            </div>
+            <div>
+              <label class="field-label" for="qqCursorMode">History Cursor Mode</label>
+              <select id="qqCursorMode" onchange="syncFormToJson()">
+                <option value="auto">Auto (Recommended)</option>
+                <option value="seq">message_seq (LLBot / NapCat)</option>
+                <option value="id">message_id (Legacy OB11)</option>
+              </select>
+              <div class="field-hint">Auto tries message_seq first and falls back to message_id.</div>
+            </div>
           </div>
         </div>
-        <div style="margin-top: 12px;">
-          <label class="muted">Config JSON</label>
-          <textarea id="configJson">{"wsUrl":"ws://127.0.0.1:3001","accessToken":""}</textarea>
+
+        <!-- Teams Form -->
+        <div id="form-teams" class="platform-form hidden">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="teamsMode">Bridge Storage Mode</label>
+              <select id="teamsMode" onchange="updateTeamsModeUi(); syncFormToJson();">
+                <option value="rclone">rclone Remote (OneDrive / Cloud)</option>
+                <option value="local">Local Directory</option>
+              </select>
+            </div>
+            <div id="teamsRemoteWrap">
+              <label class="field-label" for="teamsRcloneRemote">rclone Remote Path</label>
+              <input id="teamsRcloneRemote" type="text" placeholder="onedrive:AnnaTeamsBridge" oninput="syncFormToJson()" />
+              <div class="field-hint">Must match a configured rclone remote inside the container.</div>
+            </div>
+            <div id="teamsDirWrap" class="hidden">
+              <label class="field-label" for="teamsBridgeDir">Local Bridge Directory</label>
+              <input id="teamsBridgeDir" type="text" placeholder="/opt/teams-bridge/data" oninput="syncFormToJson()" />
+              <div class="field-hint">Folder containing chats.json, msgs/, and outbox/.</div>
+            </div>
+          </div>
         </div>
-        <div class="row" style="margin-top: 12px;">
-          <button onclick="saveAdapter()">Save &amp; Start</button>
+
+        <!-- WhatsApp Form -->
+        <div id="form-whatsapp" class="platform-form hidden">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="waSidecarUrl">Sidecar Endpoint (optional)</label>
+              <input id="waSidecarUrl" type="text" placeholder="ws://127.0.0.1:5201" oninput="syncFormToJson()" />
+              <div class="field-hint">WhatsApp connects via AnnaHub sidecar (/internal/adapter).</div>
+            </div>
+            <div>
+              <label class="field-label" for="waSessionDir">Session Path</label>
+              <input id="waSessionDir" type="text" placeholder="/app/data/whatsapp" oninput="syncFormToJson()" />
+            </div>
+          </div>
+        </div>
+
+        <!-- LINE Form -->
+        <div id="form-line" class="platform-form hidden">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="lineSidecarUrl">Sidecar Endpoint (optional)</label>
+              <input id="lineSidecarUrl" type="text" placeholder="ws://127.0.0.1:5202" oninput="syncFormToJson()" />
+              <div class="field-hint">LINE (line-rs) connects via AnnaHub sidecar (/internal/adapter).</div>
+            </div>
+            <div>
+              <label class="field-label" for="lineToken">Auth Token (optional)</label>
+              <input id="lineToken" type="password" placeholder="Optional sidecar token" oninput="syncFormToJson()" />
+            </div>
+          </div>
+        </div>
+
+        <details class="advanced" id="advancedJsonDetails">
+          <summary>Advanced: Raw JSON Config</summary>
+          <div style="margin-top:10px;">
+            <textarea id="configJson" spellcheck="false" oninput="onManualJsonInput()">{"wsUrl":"ws://127.0.0.1:3001","accessToken":"","historyCursorMode":"auto"}</textarea>
+          </div>
+        </details>
+
+        <div class="row" style="margin-top:16px;">
+          <button id="saveBtn" onclick="saveAdapter()">Save &amp; Start</button>
+          <button type="button" class="secondary" onclick="resetCurrentForm()">Reset Fields</button>
         </div>
       </div>
 
+      <!-- Security / Passkeys -->
       <div class="card">
-        <div class="header" style="margin-bottom: 12px;">
-          <h2 style="margin:0;">Configured Adapters</h2>
-          <button class="secondary" onclick="loadAdapters()">Refresh</button>
+        <div class="card-header" style="margin-bottom:6px;">
+          <div>
+            <h2 class="card-title">Security &amp; Passkeys</h2>
+            <p class="card-sub" id="passkeyHint"></p>
+          </div>
+          <button id="registerPasskeyBtn" class="secondary sm" onclick="registerPasskey()">Register Passkey</button>
         </div>
-        <div id="adaptersList" class="grid"></div>
       </div>
     </div>
   </div>
 
+  <div id="toast" class="toast"></div>
+
   <script>
+    const PLATFORM_META = {
+      qq:       { label: 'QQ (OneBot 11)', short: 'QQ', cls: 'plat-qq' },
+      teams:    { label: 'Microsoft Teams', short: 'MS', cls: 'plat-teams' },
+      whatsapp: { label: 'WhatsApp', short: 'WA', cls: 'plat-whatsapp' },
+      line:     { label: 'LINE', short: 'LN', cls: 'plat-line' }
+    };
+
+    let currentPlatform = 'qq';
+    let manualJsonDirty = false;
+    let toastTimer = null;
+
+    function showToast(msg, kind = '') {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'toast show' + (kind ? ' ' + kind : '');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+    }
+
     const api = async (path, opts = {}) => {
       const res = await fetch('/setup/api' + path, {
         credentials: 'same-origin',
@@ -202,6 +586,10 @@
       return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     };
 
+    document.getElementById('enabledToggle').addEventListener('change', (e) => {
+      document.getElementById('enabledLabel').textContent = e.target.checked ? 'Enabled' : 'Disabled';
+    });
+
     function checkWebAuthnSupport() {
       const ok = window.isSecureContext && !!window.PublicKeyCredential;
       document.getElementById('passkeyLoginBtn').disabled = !ok;
@@ -210,15 +598,111 @@
       const hint = document.getElementById('passkeyHint');
       if (hint) {
         hint.textContent = ok
-          ? 'WebAuthn is available in this secure context.'
+          ? 'WebAuthn is available. Register a Passkey for passwordless sign-in.'
           : 'Passkeys require HTTPS or localhost (secure context).';
       }
+    }
+
+    function updateTeamsModeUi() {
+      const mode = document.getElementById('teamsMode').value;
+      document.getElementById('teamsRemoteWrap').classList.toggle('hidden', mode !== 'rclone');
+      document.getElementById('teamsDirWrap').classList.toggle('hidden', mode !== 'local');
+    }
+
+    function selectPlatform(platform) {
+      currentPlatform = platform;
+      manualJsonDirty = false;
+      document.querySelectorAll('.plat-tab').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.platform === platform);
+      });
+      document.querySelectorAll('.platform-form').forEach(f => f.classList.add('hidden'));
+      const target = document.getElementById('form-' + platform);
+      if (target) target.classList.remove('hidden');
+      const meta = PLATFORM_META[platform] || { label: platform.toUpperCase() };
+      document.getElementById('formTitle').textContent = 'Configure ' + meta.label;
+      syncFormToJson();
+    }
+
+    function buildConfigFromForm() {
+      if (currentPlatform === 'qq') {
+        const cfg = {
+          wsUrl: document.getElementById('qqWsUrl').value.trim() || 'ws://127.0.0.1:3001',
+          accessToken: document.getElementById('qqToken').value,
+          historyCursorMode: document.getElementById('qqCursorMode').value || 'auto'
+        };
+        return cfg;
+      }
+      if (currentPlatform === 'teams') {
+        const mode = document.getElementById('teamsMode').value;
+        if (mode === 'rclone') {
+          return {
+            useRclone: true,
+            rcloneRemote: document.getElementById('teamsRcloneRemote').value.trim() || 'onedrive:AnnaTeamsBridge'
+          };
+        }
+        return {
+          useRclone: false,
+          bridgeDir: document.getElementById('teamsBridgeDir').value.trim() || '/opt/teams-bridge/data'
+        };
+      }
+      if (currentPlatform === 'whatsapp') {
+        return {
+          sidecarUrl: document.getElementById('waSidecarUrl').value.trim(),
+          sessionDir: document.getElementById('waSessionDir').value.trim() || '/app/data/whatsapp'
+        };
+      }
+      if (currentPlatform === 'line') {
+        return {
+          sidecarUrl: document.getElementById('lineSidecarUrl').value.trim(),
+          authToken: document.getElementById('lineToken').value
+        };
+      }
+      return {};
+    }
+
+    function applyConfigToForm(platform, cfg = {}) {
+      if (platform === 'qq') {
+        document.getElementById('qqWsUrl').value = cfg.wsUrl || '';
+        document.getElementById('qqToken').value = cfg.accessToken || '';
+        document.getElementById('qqCursorMode').value = cfg.historyCursorMode || 'auto';
+      } else if (platform === 'teams') {
+        const useRclone = cfg.useRclone !== undefined ? !!cfg.useRclone : !!cfg.rcloneRemote || (cfg.bridgeDir || '').includes(':');
+        document.getElementById('teamsMode').value = useRclone ? 'rclone' : 'local';
+        document.getElementById('teamsRcloneRemote').value = cfg.rcloneRemote || '';
+        document.getElementById('teamsBridgeDir').value = cfg.bridgeDir || '';
+        updateTeamsModeUi();
+      } else if (platform === 'whatsapp') {
+        document.getElementById('waSidecarUrl').value = cfg.sidecarUrl || '';
+        document.getElementById('waSessionDir').value = cfg.sessionDir || '';
+      } else if (platform === 'line') {
+        document.getElementById('lineSidecarUrl').value = cfg.sidecarUrl || '';
+        document.getElementById('lineToken').value = cfg.authToken || '';
+      }
+      document.getElementById('configJson').value = JSON.stringify(cfg, null, 2);
+      manualJsonDirty = false;
+    }
+
+    function syncFormToJson() {
+      const cfg = buildConfigFromForm();
+      document.getElementById('configJson').value = JSON.stringify(cfg, null, 2);
+      manualJsonDirty = false;
+    }
+
+    function onManualJsonInput() {
+      manualJsonDirty = true;
+    }
+
+    function resetCurrentForm() {
+      applyConfigToForm(currentPlatform, {});
+      showToast('Fields cleared.');
     }
 
     async function refreshStatus() {
       try {
         const s = await api('/status');
-        document.getElementById('authBadge').textContent = s.authenticated ? 'Authenticated' : 'Locked';
+        const badge = document.getElementById('authBadge');
+        badge.textContent = s.authenticated ? 'Authenticated' : 'Locked';
+        badge.className = 'badge ' + (s.authenticated ? 'ok' : '');
         document.getElementById('logoutBtn').classList.toggle('hidden', !s.authenticated);
         document.getElementById('loginView').classList.toggle('hidden', s.authenticated);
         document.getElementById('appView').classList.toggle('hidden', !s.authenticated);
@@ -226,7 +710,9 @@
           await loadAdapters();
         }
       } catch (e) {
-        document.getElementById('authBadge').textContent = 'Access Denied (LAN only)';
+        const badge = document.getElementById('authBadge');
+        badge.textContent = 'Access Denied (LAN only)';
+        badge.className = 'badge err';
       }
     }
 
@@ -248,82 +734,151 @@
     }
 
     async function registerPasskey() {
-      const { challengeId, options } = await api('/passkey/register-options', { method: 'POST' });
-      options.challenge = b64uToBuf(options.challenge);
-      options.user.id = b64uToBuf(options.user.id);
-      if (options.excludeCredentials) {
-        options.excludeCredentials = options.excludeCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
-      }
-      const cred = await navigator.credentials.create({ publicKey: options });
-      const attestation = {
-        id: cred.id,
-        rawId: bufToB64u(cred.rawId),
-        type: cred.type,
-        response: {
-          attestationObject: bufToB64u(cred.response.attestationObject),
-          clientDataJSON: bufToB64u(cred.response.clientDataJSON)
+      try {
+        const { challengeId, options } = await api('/passkey/register-options', { method: 'POST' });
+        options.challenge = b64uToBuf(options.challenge);
+        options.user.id = b64uToBuf(options.user.id);
+        if (options.excludeCredentials) {
+          options.excludeCredentials = options.excludeCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
         }
-      };
-      await api('/passkey/register', {
-        method: 'POST',
-        body: JSON.stringify({ challengeId, attestation, deviceName: navigator.platform || 'Browser' })
-      });
-      alert('Passkey registered!');
+        const cred = await navigator.credentials.create({ publicKey: options });
+        const attestation = {
+          id: cred.id,
+          rawId: bufToB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            attestationObject: bufToB64u(cred.response.attestationObject),
+            clientDataJSON: bufToB64u(cred.response.clientDataJSON)
+          }
+        };
+        await api('/passkey/register', {
+          method: 'POST',
+          body: JSON.stringify({ challengeId, attestation, deviceName: navigator.platform || 'Browser' })
+        });
+        showToast('Passkey registered!', 'ok');
+      } catch (e) {
+        showToast('Passkey registration failed: ' + e.message, 'err');
+      }
     }
 
     async function loginPasskey() {
-      const { challengeId, options } = await api('/passkey/login-options', { method: 'POST' });
-      options.challenge = b64uToBuf(options.challenge);
-      if (options.allowCredentials) {
-        options.allowCredentials = options.allowCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
-      }
-      const cred = await navigator.credentials.get({ publicKey: options });
-      const assertion = {
-        id: cred.id,
-        rawId: bufToB64u(cred.rawId),
-        type: cred.type,
-        response: {
-          authenticatorData: bufToB64u(cred.response.authenticatorData),
-          clientDataJSON: bufToB64u(cred.response.clientDataJSON),
-          signature: bufToB64u(cred.response.signature),
-          userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null
+      try {
+        const { challengeId, options } = await api('/passkey/login-options', { method: 'POST' });
+        options.challenge = b64uToBuf(options.challenge);
+        if (options.allowCredentials) {
+          options.allowCredentials = options.allowCredentials.map(c => ({ ...c, id: b64uToBuf(c.id) }));
         }
-      };
-      await api('/passkey/login', {
-        method: 'POST',
-        body: JSON.stringify({ challengeId, assertion })
-      });
-      await refreshStatus();
+        const cred = await navigator.credentials.get({ publicKey: options });
+        const assertion = {
+          id: cred.id,
+          rawId: bufToB64u(cred.rawId),
+          type: cred.type,
+          response: {
+            authenticatorData: bufToB64u(cred.response.authenticatorData),
+            clientDataJSON: bufToB64u(cred.response.clientDataJSON),
+            signature: bufToB64u(cred.response.signature),
+            userHandle: cred.response.userHandle ? bufToB64u(cred.response.userHandle) : null
+          }
+        };
+        await api('/passkey/login', {
+          method: 'POST',
+          body: JSON.stringify({ challengeId, assertion })
+        });
+        await refreshStatus();
+      } catch (e) {
+        showToast('Passkey login failed: ' + e.message, 'err');
+      }
+    }
+
+    async function editAdapter(platform) {
+      try {
+        const data = await api('/adapters/' + encodeURIComponent(platform));
+        selectPlatform(platform);
+        document.getElementById('enabledToggle').checked = !!data.enabled;
+        document.getElementById('enabledLabel').textContent = data.enabled ? 'Enabled' : 'Disabled';
+        applyConfigToForm(platform, data.config || {});
+        document.getElementById('formTitle').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        showToast('Loaded ' + platform.toUpperCase() + ' settings.');
+      } catch (e) {
+        showToast('Failed to load config: ' + e.message, 'err');
+      }
     }
 
     async function saveAdapter() {
-      const platform = document.getElementById('platformSelect').value;
-      const enabled = document.getElementById('enabledSelect').value === 'true';
-      const config = JSON.parse(document.getElementById('configJson').value || '{}');
-      await api('/adapters/' + encodeURIComponent(platform), {
-        method: 'PUT',
-        body: JSON.stringify({ enabled, config })
-      });
-      await loadAdapters();
+      const btn = document.getElementById('saveBtn');
+      const enabled = document.getElementById('enabledToggle').checked;
+      let config;
+      try {
+        config = manualJsonDirty
+          ? JSON.parse(document.getElementById('configJson').value || '{}')
+          : buildConfigFromForm();
+      } catch (e) {
+        showToast('Invalid JSON: ' + e.message, 'err');
+        return;
+      }
+
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      try {
+        await api('/adapters/' + encodeURIComponent(currentPlatform), {
+          method: 'PUT',
+          body: JSON.stringify({ enabled, config })
+        });
+        document.getElementById('configJson').value = JSON.stringify(config, null, 2);
+        manualJsonDirty = false;
+        showToast(currentPlatform.toUpperCase() + ' saved & started!', 'ok');
+        await loadAdapters();
+      } catch (e) {
+        showToast('Save failed: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save & Start';
+      }
     }
 
     async function reconnectAdapter(platform) {
-      await api('/adapters/' + encodeURIComponent(platform) + '/reconnect', { method: 'POST' });
-      await loadAdapters();
+      try {
+        await api('/adapters/' + encodeURIComponent(platform) + '/reconnect', { method: 'POST' });
+        showToast('Reconnected ' + platform.toUpperCase(), 'ok');
+        await loadAdapters();
+      } catch (e) {
+        showToast('Reconnect failed: ' + e.message, 'err');
+      }
     }
 
     async function deleteAdapter(platform) {
-      await api('/adapters/' + encodeURIComponent(platform), { method: 'DELETE' });
-      await loadAdapters();
+      if (!confirm('Delete adapter "' + platform.toUpperCase() + '"?')) return;
+      try {
+        await api('/adapters/' + encodeURIComponent(platform), { method: 'DELETE' });
+        showToast('Deleted ' + platform.toUpperCase(), 'ok');
+        await loadAdapters();
+      } catch (e) {
+        showToast('Delete failed: ' + e.message, 'err');
+      }
     }
 
     async function showQr(platform) {
-      const data = await api('/qr/' + encodeURIComponent(platform));
-      const el = document.getElementById('qr-' + platform);
-      if (el) {
-        el.classList.remove('hidden');
-        el.textContent = data.qrCodeData ? ('QR: ' + data.qrCodeData) : ('Status: ' + data.status + ' (no QR)');
+      try {
+        const data = await api('/qr/' + encodeURIComponent(platform));
+        const el = document.getElementById('qr-' + platform);
+        if (el) {
+          el.classList.remove('hidden');
+          el.textContent = data.qrCodeData ? ('QR: ' + data.qrCodeData) : ('Status: ' + data.status + ' (no QR required)');
+        }
+      } catch (e) {
+        showToast('QR fetch failed: ' + e.message, 'err');
       }
+    }
+
+    function esc(s) {
+      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function statusBadgeClass(status) {
+      if (status === 'Connected') return 'ok';
+      if (status === 'Connecting' || status === 'QrRequired') return 'warn';
+      if (status === 'Error') return 'err';
+      return '';
     }
 
     async function loadAdapters() {
@@ -331,23 +886,32 @@
       const container = document.getElementById('adaptersList');
       container.innerHTML = '';
       if (!adapters.length) {
-        container.innerHTML = '<p class="muted">No adapters configured yet.</p>';
+        container.innerHTML = '<p class="muted" style="margin:0;">No adapters configured yet. Use the form below to connect your first platform.</p>';
         return;
       }
       adapters.forEach(a => {
+        const meta = PLATFORM_META[a.platform] || { label: a.platform.toUpperCase(), short: a.platform.slice(0, 2).toUpperCase(), cls: 'plat-default' };
         const card = document.createElement('div');
-        card.className = 'card';
-        card.style.marginBottom = '0';
+        card.className = 'adapter-card';
+        const subtitle = a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled (waiting for connection)' : 'Disabled');
         card.innerHTML = `
-          <div class="row" style="justify-content:space-between;">
-            <strong>${a.platform.toUpperCase()}</strong>
-            <span class="badge"><span class="status-dot status-${a.status}"></span>${a.status}</span>
+          <div class="row between" style="flex-wrap:nowrap;">
+            <div class="plat-head">
+              <div class="plat-icon ${meta.cls}">${meta.short}</div>
+              <div>
+                <div style="font-weight:700;font-size:0.95rem;">${esc(meta.label)}</div>
+                <div class="muted" style="font-size:0.78rem;">${esc(subtitle)}</div>
+              </div>
+            </div>
+            <span class="badge ${statusBadgeClass(a.status)}">
+              <span class="status-dot dot-${a.status}"></span>${a.status}
+            </span>
           </div>
-          <p class="muted">${a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled' : 'Disabled')}</p>
           <div class="row">
-            <button class="secondary" onclick="reconnectAdapter('${a.platform}')">Reconnect</button>
-            <button class="secondary" onclick="showQr('${a.platform}')">QR</button>
-            <button class="danger" onclick="deleteAdapter('${a.platform}')">Delete</button>
+            <button class="secondary sm" onclick="editAdapter('${a.platform}')">Edit</button>
+            <button class="secondary sm" onclick="reconnectAdapter('${a.platform}')">Reconnect</button>
+            <button class="secondary sm" onclick="showQr('${a.platform}')">QR</button>
+            <button class="danger sm" onclick="deleteAdapter('${a.platform}')">Delete</button>
           </div>
           <div id="qr-${a.platform}" class="qr-box hidden"></div>
         `;
@@ -356,6 +920,7 @@
     }
 
     checkWebAuthnSupport();
+    selectPlatform('qq');
     refreshStatus();
   </script>
 </body>
