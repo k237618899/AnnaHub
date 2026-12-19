@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Http;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -52,6 +53,7 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly string _bridgeRoot;
         private readonly bool _useRclone;
         private readonly IHubRepository _repository;
+        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
         private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _chatTitles = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenMessageKeys = new(StringComparer.Ordinal);
@@ -130,7 +132,7 @@ namespace AnnaHub.Core.Adapters.Teams
         {
             string nativeChatId = StripPrefix(chatId);
             string msgId = clientMsgId ?? $"teams:outbox:{Guid.NewGuid():N}";
-            var graphBody = BuildGraphBody(segments);
+            var graphBody = await BuildGraphBodyAsync(segments, ct).ConfigureAwait(false);
             string plainText = string.Concat(segments.Where(s => s.Type == "text").Select(s => s.Text ?? string.Empty));
 
             var outboxItem = new JObject
@@ -293,6 +295,47 @@ namespace AnnaHub.Core.Adapters.Teams
             }
 
             return body;
+        }
+
+        private async Task<JObject> BuildGraphBodyAsync(IReadOnlyList<HubSegmentDto> segments, CancellationToken ct)
+        {
+            var resolved = new List<HubSegmentDto>(segments.Count);
+            foreach (var seg in segments)
+            {
+                if (seg != null && seg.Type == "image" && !string.IsNullOrEmpty(seg.Url) &&
+                    (seg.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                     seg.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                {
+                    try
+                    {
+                        using var resp = await _httpClient.GetAsync(seg.Url, ct).ConfigureAwait(false);
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                            string mime = resp.Content.Headers.ContentType?.MediaType ?? seg.MimeType ?? "image/png";
+                            resolved.Add(new HubSegmentDto
+                            {
+                                Type = "image",
+                                Url = Convert.ToBase64String(bytes),
+                                MimeType = mime
+                            });
+                            continue;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[Teams] failed downloading outgoing image: {ex.Message}");
+                    }
+
+                    resolved.Add(new HubSegmentDto { Type = "text", Text = "[圖片]" });
+                }
+                else
+                {
+                    resolved.Add(seg!);
+                }
+            }
+
+            return BuildGraphBody(resolved);
         }
 
         private async Task PollLoopAsync(CancellationToken ct)
@@ -715,18 +758,20 @@ namespace AnnaHub.Core.Adapters.Teams
 
         private async Task WriteBridgeFileAsync(string subDir, string fileName, string content, CancellationToken ct)
         {
+            // Power Automate json() parser rejects UTF-8 BOM (0xEF 0xBB 0xBF); always emit BOM-less UTF-8.
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             if (!_useRclone)
             {
                 string dir = Path.Combine(_bridgeRoot, subDir);
                 Directory.CreateDirectory(dir);
-                await File.WriteAllTextAsync(Path.Combine(dir, fileName), content, Encoding.UTF8, ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(Path.Combine(dir, fileName), content, utf8NoBom, ct).ConfigureAwait(false);
                 return;
             }
 
             string tempFile = Path.GetTempFileName();
             try
             {
-                await File.WriteAllTextAsync(tempFile, content, Encoding.UTF8, ct).ConfigureAwait(false);
+                await File.WriteAllTextAsync(tempFile, content, utf8NoBom, ct).ConfigureAwait(false);
                 string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{subDir}/{fileName}";
                 using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
