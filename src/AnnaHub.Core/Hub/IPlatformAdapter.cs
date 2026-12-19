@@ -69,5 +69,17 @@ namespace AnnaHub.Core.Hub
 
         Task<IReadOnlyList<string>> FetchCustomStickersAsync(int count = 48, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+
+        Task<HubMessageDto?> FetchMessageAsync(string chatId, string messageId, CancellationToken ct = default)
+            => Task.FromResult<HubMessageDto?>(null);
+
+        Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
+            => Task.FromResult<string?>(null);
+
+        Task<string?> ResolveFileUrlAsync(string chatId, string fileId, CancellationToken ct = default)
+            => Task.FromResult<string?>(null);
+
+        Task<IReadOnlyList<HubMessageDto>> FetchForwardMessagesAsync(string forwardId, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<HubMessageDto>>(Array.Empty<HubMessageDto>());
     }
 }

@@ -136,6 +136,10 @@ namespace AnnaHub.Core.Hub
                     "messages.send" or "message.send" => await HandleMessagesSendAsync(id, req.Platform, p, ct).ConfigureAwait(false),
                     "messages.recall" or "message.recall" => await HandleMessagesRecallAsync(id, req.Platform, p, ct).ConfigureAwait(false),
                     "messages.search" or "message.search" => await HandleMessagesSearchAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "messages.get" or "message.get" => await HandleMessageGetAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "media.resolve" => await HandleMediaResolveAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "file.resolve" => await HandleFileResolveAsync(id, req.Platform, p, ct).ConfigureAwait(false),
+                    "forward.get" => await HandleForwardGetAsync(id, req.Platform, p, ct).ConfigureAwait(false),
                     "stickers.list" or "sticker.list" => await HandleStickersListAsync(id, req.Platform, p, ct).ConfigureAwait(false),
 
                     _ => ErrorResponse(id, $"Unknown action: {action}")
@@ -244,8 +248,26 @@ namespace AnnaHub.Core.Hub
             string? cursor = p.Value<string>("cursor");
             int limit = p.Value<int?>("limit") ?? 50;
 
-            var page = await _repository.ListMessagesAsync(plat, chatId, cursor, limit, ct).ConfigureAwait(false);
-            bool needRemote = page.Items == null || page.Items.Count < limit;
+            bool isAdapterCursor = !string.IsNullOrWhiteSpace(cursor) &&
+                (cursor.StartsWith("seq:", StringComparison.OrdinalIgnoreCase) ||
+                 cursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase));
+
+            HubPageResult<HubMessageDto> page;
+            if (!isAdapterCursor)
+            {
+                page = await _repository.ListMessagesAsync(plat, chatId, cursor, limit, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                page = new HubPageResult<HubMessageDto>
+                {
+                    Items = new List<HubMessageDto>(),
+                    HasMore = false,
+                    NextCursor = null
+                };
+            }
+
+            bool needRemote = isAdapterCursor || page.Items == null || page.Items.Count < limit;
             if (needRemote && _adapters.TryGetValue(plat, out var adapter))
             {
                 try
@@ -333,6 +355,79 @@ namespace AnnaHub.Core.Hub
 
             var page = await _repository.SearchMessagesAsync(plat, chatId, query, cursor, limit, ct).ConfigureAwait(false);
             return OkResponse(id, JToken.FromObject(page));
+        }
+
+        private async Task<HubResponse> HandleMessageGetAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? string.Empty;
+            string messageId = p.Value<string>("message_id") ?? throw new ArgumentException("message_id is required");
+
+            if (!_adapters.TryGetValue(plat, out var adapter))
+            {
+                return OkResponse(id, JValue.CreateNull());
+            }
+
+            var msg = await adapter.FetchMessageAsync(chatId, messageId, ct).ConfigureAwait(false);
+            if (msg != null)
+            {
+                if (string.IsNullOrEmpty(msg.Platform)) msg.Platform = plat;
+                if (!string.IsNullOrEmpty(chatId)) msg.ChatId = chatId;
+                await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                return OkResponse(id, JToken.FromObject(msg));
+            }
+            return OkResponse(id, JValue.CreateNull());
+        }
+
+        private async Task<HubResponse> HandleMediaResolveAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string resourceId = p.Value<string>("resource_id") ?? p.Value<string>("file") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(resourceId))
+            {
+                return OkResponse(id, new JObject { ["url"] = string.Empty });
+            }
+
+            if (resourceId.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                resourceId.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                return OkResponse(id, new JObject { ["url"] = resourceId });
+            }
+
+            if (!_adapters.TryGetValue(plat, out var adapter))
+            {
+                return OkResponse(id, new JObject { ["url"] = string.Empty });
+            }
+
+            string? url = await adapter.ResolveMediaUrlAsync(resourceId, ct).ConfigureAwait(false);
+            return OkResponse(id, new JObject { ["url"] = url ?? string.Empty });
+        }
+
+        private async Task<HubResponse> HandleFileResolveAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string chatId = p.Value<string>("chat_id") ?? string.Empty;
+            string fileId = p.Value<string>("file_id") ?? p.Value<string>("file") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(fileId) || !_adapters.TryGetValue(plat, out var adapter))
+            {
+                return OkResponse(id, new JObject { ["url"] = string.Empty });
+            }
+
+            string? url = await adapter.ResolveFileUrlAsync(chatId, fileId, ct).ConfigureAwait(false);
+            return OkResponse(id, new JObject { ["url"] = url ?? string.Empty });
+        }
+
+        private async Task<HubResponse> HandleForwardGetAsync(string id, string? platform, JObject p, CancellationToken ct)
+        {
+            string plat = ResolvePlatform(platform, p);
+            string forwardId = p.Value<string>("forward_id") ?? p.Value<string>("id") ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(forwardId) || !_adapters.TryGetValue(plat, out var adapter))
+            {
+                return OkResponse(id, new JArray());
+            }
+
+            var items = await adapter.FetchForwardMessagesAsync(forwardId, ct).ConfigureAwait(false);
+            return OkResponse(id, JArray.FromObject(items ?? Array.Empty<HubMessageDto>()));
         }
 
         private async Task<HubResponse> HandleStickersListAsync(string id, string? platform, JObject p, CancellationToken ct)

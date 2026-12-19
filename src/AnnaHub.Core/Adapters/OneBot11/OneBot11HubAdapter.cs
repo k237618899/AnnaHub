@@ -254,10 +254,8 @@ namespace AnnaHub.Core.Adapters.OneBot11
             if (!string.IsNullOrEmpty(cursor))
             {
                 string rawCursor = cursor.Trim();
-                bool isExplicitId = false;
                 if (rawCursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase))
                 {
-                    isExplicitId = true;
                     rawCursor = rawCursor.Substring(3);
                 }
                 else if (rawCursor.StartsWith("seq:", StringComparison.OrdinalIgnoreCase))
@@ -266,27 +264,16 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 }
                 else if (PgHubRepository.TryDecodeMsgCursor(rawCursor, out _, out string decodedMsgId))
                 {
-                    isExplicitId = true;
                     rawCursor = decodedMsgId;
                 }
 
                 string cleanCursor = StripPrefix(rawCursor);
                 if (!string.IsNullOrEmpty(cleanCursor))
                 {
+                    // Match AnnaMessagerNext OneBot11Backend: pass message_seq for both seq: and id: cursors (LLOneBot/NapCat compatible).
                     if (long.TryParse(cleanCursor, out long parsedVal) && parsedVal != 0)
                     {
-                        if (isExplicitId)
-                        {
-                            args["message_id"] = parsedVal;
-                        }
-                        else
-                        {
-                            args["message_seq"] = parsedVal;
-                        }
-                    }
-                    else
-                    {
-                        args[isExplicitId ? "message_id" : "message_seq"] = cleanCursor;
+                        args["message_seq"] = parsedVal;
                     }
                 }
             }
@@ -294,10 +281,10 @@ namespace AnnaHub.Core.Adapters.OneBot11
             var resp = await CallApiAsync(action, args, ct).ConfigureAwait(false);
             var list = new List<HubMessageDto>();
             long earliestTime = long.MaxValue;
-            string? earliestSeqCursor = null;
-            string? earliestIdCursor = null;
+            long earliestSeqNum = 0;
+            string? earliestCursor = null;
 
-            var messages = resp["data"]?["messages"] as JArray;
+            var messages = resp["data"]?["messages"] as JArray ?? resp["data"] as JArray;
             if (messages != null)
             {
                 foreach (var item in messages)
@@ -306,31 +293,235 @@ namespace AnnaHub.Core.Adapters.OneBot11
                     var mapped = MapOneBotMessage(obj, chatId);
                     list.Add(mapped);
 
+                    long? rawMsgSeq = obj.Value<long?>("message_seq") ?? obj.Value<long?>("real_seq");
+                    string? itemCursor = null;
+                    if (rawMsgSeq.HasValue && rawMsgSeq.Value != 0)
+                    {
+                        itemCursor = $"seq:{rawMsgSeq.Value}";
+                    }
+                    else if (!string.IsNullOrEmpty(mapped.MessageId))
+                    {
+                        itemCursor = $"id:{StripPrefix(mapped.MessageId)}";
+                    }
+
                     long ts = mapped.Timestamp > 0 ? mapped.Timestamp : long.MaxValue;
-                    if (ts < earliestTime || (ts == earliestTime && earliestIdCursor == null))
+                    bool isEarlier = ts < earliestTime ||
+                        (ts == earliestTime && rawMsgSeq.HasValue && rawMsgSeq.Value > 0 && earliestSeqNum > 0 && rawMsgSeq.Value < earliestSeqNum);
+                    if (earliestCursor == null || isEarlier)
                     {
                         earliestTime = ts;
-                        long? msgSeq = obj.Value<long?>("message_seq") ?? obj.Value<long?>("real_seq");
-                        if (msgSeq.HasValue && msgSeq.Value != 0)
-                        {
-                            earliestSeqCursor = $"seq:{msgSeq.Value}";
-                        }
-                        else
-                        {
-                            earliestSeqCursor = null;
-                        }
-                        earliestIdCursor = !string.IsNullOrEmpty(mapped.MessageId) ? $"id:{mapped.MessageId}" : null;
+                        earliestSeqNum = rawMsgSeq ?? 0;
+                        earliestCursor = itemCursor;
                     }
                 }
             }
 
-            string? nextCursor = earliestSeqCursor ?? earliestIdCursor;
+            bool cursorMoved = !string.IsNullOrEmpty(earliestCursor) &&
+                !string.Equals(earliestCursor, cursor, StringComparison.Ordinal);
+
             return new HubPageResult<HubMessageDto>
             {
                 Items = list,
-                HasMore = list.Count >= Math.Max(1, limit - 1) && !string.IsNullOrEmpty(nextCursor),
-                NextCursor = nextCursor
+                HasMore = list.Count > 0 && cursorMoved,
+                NextCursor = earliestCursor
             };
+        }
+
+        public async Task<HubMessageDto?> FetchMessageAsync(string chatId, string messageId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(messageId)) return null;
+            string rawId = StripPrefix(messageId);
+            var args = new JObject
+            {
+                ["message_id"] = long.TryParse(rawId, out long numId) ? numId : rawId
+            };
+            var resp = await CallApiAsync("get_msg", args, ct).ConfigureAwait(false);
+            if (resp["data"] is not JObject data) return null;
+
+            string resolvedChatId = chatId;
+            if (string.IsNullOrWhiteSpace(resolvedChatId))
+            {
+                bool isGroup = string.Equals(data.Value<string>("message_type"), "group", StringComparison.OrdinalIgnoreCase);
+                resolvedChatId = isGroup
+                    ? $"qq:group:{data.Value<long>("group_id")}"
+                    : $"qq:private:{data.Value<long>("user_id")}";
+            }
+            return MapOneBotMessage(data, resolvedChatId);
+        }
+
+        public async Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(resourceId)) return null;
+            if (IsHttpUrl(resourceId)) return resourceId;
+
+            if (LooksLikeAudioFile(resourceId))
+            {
+                try
+                {
+                    var recResp = await CallApiAsync("get_record", new JObject
+                    {
+                        ["file"] = resourceId,
+                        ["out_format"] = "mp3"
+                    }, ct).ConfigureAwait(false);
+                    var resolved = ExtractMediaResult(recResp, "audio/mp3");
+                    if (!string.IsNullOrEmpty(resolved)) return resolved;
+                }
+                catch { }
+            }
+
+            if (LooksLikeImageFile(resourceId))
+            {
+                try
+                {
+                    var imgResp = await CallApiAsync("get_image", new JObject { ["file"] = resourceId }, ct).ConfigureAwait(false);
+                    var resolved = ExtractMediaResult(imgResp, null);
+                    if (!string.IsNullOrEmpty(resolved)) return resolved;
+                }
+                catch { }
+            }
+
+            try
+            {
+                var fileResp = await CallApiAsync("get_file", new JObject { ["file"] = resourceId, ["file_id"] = resourceId }, ct).ConfigureAwait(false);
+                var resolved = ExtractMediaResult(fileResp, null);
+                if (!string.IsNullOrEmpty(resolved)) return resolved;
+            }
+            catch { }
+
+            return null;
+        }
+
+        public async Task<string?> ResolveFileUrlAsync(string chatId, string fileId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(fileId)) return null;
+            if (IsHttpUrl(fileId)) return fileId;
+
+            var (isGroup, nativeId) = ParseChatId(chatId ?? string.Empty);
+            if (!string.IsNullOrWhiteSpace(nativeId))
+            {
+                try
+                {
+                    string action = isGroup ? "get_group_file_url" : "get_private_file_url";
+                    var args = new JObject
+                    {
+                        [isGroup ? "group_id" : "user_id"] = long.TryParse(nativeId, out long numId) ? numId : nativeId,
+                        ["file_id"] = fileId
+                    };
+                    var resp = await CallApiAsync(action, args, ct).ConfigureAwait(false);
+                    var url = ExtractMediaResult(resp, null);
+                    if (!string.IsNullOrEmpty(url)) return url;
+                }
+                catch { }
+            }
+
+            try
+            {
+                var fallback = await CallApiAsync("get_file", new JObject { ["file_id"] = fileId, ["file"] = fileId }, ct).ConfigureAwait(false);
+                return ExtractMediaResult(fallback, null);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public async Task<IReadOnlyList<HubMessageDto>> FetchForwardMessagesAsync(string forwardId, CancellationToken ct = default)
+        {
+            var result = new List<HubMessageDto>();
+            if (string.IsNullOrWhiteSpace(forwardId)) return result;
+
+            try
+            {
+                var resp = await CallApiAsync("get_forward_msg", new JObject
+                {
+                    ["id"] = forwardId,
+                    ["message_id"] = forwardId
+                }, ct).ConfigureAwait(false);
+
+                var dataObj = resp["data"] as JObject;
+                var nodes = dataObj?["messages"] as JArray ?? dataObj?["message"] as JArray ?? resp["data"] as JArray;
+                if (nodes == null) return result;
+
+                foreach (var token in nodes)
+                {
+                    if (token is not JObject node) continue;
+                    var nodeData = node["data"] as JObject ?? node;
+                    var senderObj = node["sender"] as JObject ?? nodeData["sender"] as JObject;
+                    string rawSender = senderObj?["user_id"]?.ToString()
+                        ?? nodeData["user_id"]?.ToString()
+                        ?? nodeData["uin"]?.ToString()
+                        ?? string.Empty;
+                    string? senderName = senderObj?["card"]?.ToString();
+                    if (string.IsNullOrWhiteSpace(senderName))
+                    {
+                        senderName = senderObj?["nickname"]?.ToString()
+                            ?? nodeData["nickname"]?.ToString()
+                            ?? nodeData["name"]?.ToString()
+                            ?? rawSender;
+                    }
+
+                    var segToken = nodeData["message"] ?? nodeData["content"] ?? node["message"] ?? node["content"];
+                    string? rawFallback = nodeData["raw_message"]?.ToString() ?? node["raw_message"]?.ToString();
+                    var segs = ParseOneBotSegments(segToken, rawFallback, out string? replyTo);
+                    long tsSec = nodeData["time"]?.Value<long?>() ?? node["time"]?.Value<long?>() ?? 0;
+                    string msgId = nodeData["message_id"]?.ToString() ?? node["message_id"]?.ToString() ?? Guid.NewGuid().ToString("N");
+
+                    result.Add(new HubMessageDto
+                    {
+                        Platform = Platform,
+                        ChatId = string.Empty,
+                        MessageId = $"qq:{msgId}",
+                        SenderId = string.IsNullOrEmpty(rawSender) ? string.Empty : $"qq:{rawSender}",
+                        SenderName = senderName ?? string.Empty,
+                        SenderAvatarUrl = !string.IsNullOrEmpty(rawSender) && long.TryParse(rawSender, out _)
+                            ? $"https://q1.qlogo.cn/g?b=qq&nk={rawSender}&s=100"
+                            : string.Empty,
+                        ReplyToMessageId = replyTo,
+                        Timestamp = tsSec > 0 ? tsSec * 1000 : 0,
+                        Segments = segs
+                    });
+                }
+            }
+            catch
+            {
+                // Return empty if get_forward_msg fails
+            }
+
+            return result;
+        }
+
+        private static bool IsHttpUrl(string? value)
+            => !string.IsNullOrEmpty(value) &&
+               (value.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                value.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+
+        private static bool LooksLikeImageFile(string name)
+        {
+            string lower = name.ToLowerInvariant();
+            return lower.EndsWith(".jpg") || lower.EndsWith(".jpeg") || lower.EndsWith(".png") ||
+                   lower.EndsWith(".gif") || lower.EndsWith(".webp") || lower.EndsWith(".bmp");
+        }
+
+        private static bool LooksLikeAudioFile(string name)
+        {
+            string lower = name.ToLowerInvariant();
+            return lower.EndsWith(".amr") || lower.EndsWith(".silk") || lower.EndsWith(".slk") ||
+                   lower.EndsWith(".wav") || lower.EndsWith(".mp3") || lower.EndsWith(".ogg") ||
+                   (!lower.Contains('.') && lower.Length > 0);
+        }
+
+        private static string? ExtractMediaResult(JObject? resp, string? base64Mime)
+        {
+            if (resp?["data"] is not JObject data) return null;
+            string? url = data["url"]?.ToString();
+            if (IsHttpUrl(url)) return url;
+
+            string? b64 = data["base64"]?.ToString();
+            if (!string.IsNullOrEmpty(b64))
+            {
+                return string.IsNullOrEmpty(base64Mime) ? $"base64://{b64}" : $"data:{base64Mime};base64,{b64}";
+            }
+            return null;
         }
 
         public async Task<AdapterMediaResult?> FetchMediaAsync(string mediaIdOrUrl, CancellationToken ct = default)
@@ -782,24 +973,62 @@ namespace AnnaHub.Core.Adapters.OneBot11
                             break;
                         case "mface":
                         case "marketface":
+                        {
+                            string? mfaceUrl = data?.Value<string>("url");
+                            string? mfaceSummary = data?.Value<string>("summary");
                             segments.Add(new HubSegmentDto
                             {
-                                Type = "text",
-                                Text = data?.Value<string>("summary") ?? "[动画表情]"
+                                Type = "image",
+                                Url = IsHttpUrl(mfaceUrl) ? mfaceUrl : string.Empty,
+                                FileId = data?.Value<string>("emoji_id"),
+                                Text = !string.IsNullOrEmpty(mfaceSummary) ? mfaceSummary : "[动画表情]"
                             });
                             break;
+                        }
                         case "image":
-                        case "video":
-                        case "file":
-                        case "record":
+                        {
+                            string? imgUrl = data?.Value<string>("url");
+                            string? imgFile = data?.Value<string>("file");
                             segments.Add(new HubSegmentDto
                             {
-                                Type = type == "record" ? "audio" : type,
-                                Url = data?.Value<string>("url") ?? data?.Value<string>("file"),
-                                FileName = data?.Value<string>("file") ?? data?.Value<string>("name"),
+                                Type = "image",
+                                Url = IsHttpUrl(imgUrl) ? imgUrl : (IsHttpUrl(imgFile) ? imgFile : string.Empty),
+                                FileId = imgFile,
+                                FileName = imgFile,
                                 Text = data?.Value<string>("summary")
                             });
                             break;
+                        }
+                        case "video":
+                        case "record":
+                        {
+                            string? mediaUrl = data?.Value<string>("url");
+                            string? mediaFile = data?.Value<string>("file");
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = type == "record" ? "audio" : "video",
+                                Url = IsHttpUrl(mediaUrl) ? mediaUrl : (IsHttpUrl(mediaFile) ? mediaFile : string.Empty),
+                                FileId = mediaFile,
+                                FileName = mediaFile
+                            });
+                            break;
+                        }
+                        case "file":
+                        {
+                            string? fileUrl = data?.Value<string>("url");
+                            string? fileId = data?.Value<string>("file_id") ?? data?.Value<string>("file");
+                            string? fileName = data?.Value<string>("name") ?? data?.Value<string>("file");
+                            long? fileSize = data?["file_size"]?.Value<long?>();
+                            segments.Add(new HubSegmentDto
+                            {
+                                Type = "file",
+                                Url = IsHttpUrl(fileUrl) ? fileUrl : string.Empty,
+                                FileId = fileId,
+                                FileName = fileName,
+                                FileSize = fileSize
+                            });
+                            break;
+                        }
                         case "reply":
                         {
                             string? rid = data?.Value<string>("id");
@@ -814,7 +1043,8 @@ namespace AnnaHub.Core.Adapters.OneBot11
                             {
                                 Type = "forward",
                                 TargetId = data?.Value<string>("id") ?? string.Empty,
-                                Text = "[聊天记录]"
+                                Text = "[聊天记录]",
+                                Raw = data?["content"]
                             });
                             break;
                         case "json":
@@ -827,7 +1057,16 @@ namespace AnnaHub.Core.Adapters.OneBot11
                                 {
                                     var card = JObject.Parse(jsonText);
                                     string? prompt = card.Value<string>("prompt");
-                                    if (!string.IsNullOrWhiteSpace(prompt)) preview = prompt;
+                                    var detail = card["meta"]?["detail_1"] as JObject ?? card["meta"]?["news"] as JObject;
+                                    string? title = detail?["title"]?.ToString();
+                                    string? desc = detail?["desc"]?.ToString();
+                                    string? url = detail?["qqdocurl"]?.ToString() ?? detail?["jumpUrl"]?.ToString();
+                                    var parts = new List<string>();
+                                    if (!string.IsNullOrWhiteSpace(prompt)) parts.Add(prompt.Trim());
+                                    else if (!string.IsNullOrWhiteSpace(title)) parts.Add($"[卡片] {title.Trim()}");
+                                    if (!string.IsNullOrWhiteSpace(desc) && !string.Equals(desc.Trim(), prompt?.Trim(), StringComparison.Ordinal)) parts.Add(desc.Trim());
+                                    if (!string.IsNullOrWhiteSpace(url)) parts.Add(url.Trim());
+                                    if (parts.Count > 0) preview = string.Join("\n", parts);
                                 }
                                 catch { }
                             }

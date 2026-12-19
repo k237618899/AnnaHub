@@ -400,6 +400,15 @@ namespace AnnaHub.Core.Storage
             int effectiveLimit = Math.Clamp(limit, 1, 200);
             string chatKey = BuildChatKey(platform, chatId);
             bool hasCursor = TryDecodeMsgCursor(cursor, out long cursorTs, out string cursorMsgId);
+            if (!string.IsNullOrWhiteSpace(cursor) && !hasCursor)
+            {
+                return new HubPageResult<HubMessageDto>
+                {
+                    Items = new List<HubMessageDto>(),
+                    HasMore = false,
+                    NextCursor = null
+                };
+            }
 
             var sb = new StringBuilder("""
                 SELECT platform, chat_id, message_id, sender_id, sender_name, sender_avatar_url,
