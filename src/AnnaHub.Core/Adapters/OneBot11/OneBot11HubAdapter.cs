@@ -31,6 +31,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private CancellationTokenSource? _cts;
         private Task? _receiveTask;
         private volatile string? _preferredIdCursorField;
+        private int _groupSeedRunning;
 
         public OneBot11HubAdapter(string wsUrl, string? accessToken, IHubRepository repository, string historyCursorMode = "auto")
         {
@@ -882,7 +883,119 @@ namespace AnnaHub.Core.Adapters.OneBot11
             {
                 Console.WriteLine($"[OneBot11] get_recent_contact failed: {ex.Message}");
             }
-            _ = recentCount;
+
+            if (recentCount == 0 && groupNames.Count > 0)
+            {
+                var groupsSnapshot = new List<KeyValuePair<string, string>>(groupNames);
+                _ = Task.Run(() => SeedRecentGroupChatsAsync(groupsSnapshot, ct), ct);
+            }
+        }
+
+        private async Task SeedRecentGroupChatsAsync(IReadOnlyList<KeyValuePair<string, string>> groups, CancellationToken ct)
+        {
+            if (Interlocked.CompareExchange(ref _groupSeedRunning, 1, 0) != 0)
+            {
+                return;
+            }
+
+            int seeded = 0;
+            try
+            {
+                using var gate = new SemaphoreSlim(4, 4);
+                var tasks = new List<Task>(groups.Count);
+
+                foreach (var kv in groups)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    string rawGid = kv.Key;
+                    string groupName = kv.Value;
+
+                    await gate.WaitAsync(ct).ConfigureAwait(false);
+                    tasks.Add(Task.Run(async () =>
+                    {
+                        try
+                        {
+                            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+                            var args = new JObject
+                            {
+                                ["group_id"] = long.TryParse(rawGid, out long gidNum) ? gidNum : rawGid,
+                                ["count"] = 1
+                            };
+                            var resp = await CallApiAsync("get_group_msg_history", args, timeoutCts.Token).ConfigureAwait(false);
+                            var messages = resp["data"]?["messages"] as JArray ?? resp["data"] as JArray;
+                            if (messages == null || messages.Count == 0) return;
+
+                            JObject? latestObj = null;
+                            long latestTs = -1;
+                            foreach (var item in messages)
+                            {
+                                if (item is not JObject obj) continue;
+                                long t = obj.Value<long?>("time") ?? 0;
+                                if (t >= latestTs)
+                                {
+                                    latestTs = t;
+                                    latestObj = obj;
+                                }
+                            }
+                            if (latestObj == null) return;
+
+                            string chatId = $"qq:group:{rawGid}";
+                            var msg = MapOneBotMessage(latestObj, chatId);
+                            if (msg.Timestamp <= 0) return;
+
+                            string preview = BuildSegmentsPreview(msg.Segments);
+                            if (!string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(msg.SenderName))
+                            {
+                                preview = $"{msg.SenderName}: {preview}";
+                            }
+
+                            await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                            var chatDto = new HubChatDto
+                            {
+                                Platform = Platform,
+                                ChatId = chatId,
+                                ChatType = "group",
+                                Title = groupName,
+                                AvatarUrl = $"https://p.qlogo.cn/gh/{rawGid}/{rawGid}/100",
+                                LastMessageId = msg.MessageId,
+                                LastMessagePreview = preview,
+                                LastMessageTime = msg.Timestamp
+                            };
+                            await _repository.UpsertChatAsync(chatDto, ct).ConfigureAwait(false);
+
+                            EventReceived?.Invoke(this, new HubAdapterEvent
+                            {
+                                Platform = Platform,
+                                Event = "chat.updated",
+                                Timestamp = msg.Timestamp,
+                                Data = JToken.FromObject(chatDto)
+                            });
+                            Interlocked.Increment(ref seeded);
+                        }
+                        catch
+                        {
+                            // Skip individual groups that fail or time out during startup seed
+                        }
+                        finally
+                        {
+                            gate.Release();
+                        }
+                    }, ct));
+                }
+
+                await Task.WhenAll(tasks).ConfigureAwait(false);
+                Console.WriteLine($"[OneBot11] seeded {seeded}/{groups.Count} group chats via get_group_msg_history(count=1)");
+            }
+            catch
+            {
+                // Ignore cancellation / shutdown
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _groupSeedRunning, 0);
+            }
         }
 
         private async Task ReceiveLoopAsync(CancellationToken ct)
