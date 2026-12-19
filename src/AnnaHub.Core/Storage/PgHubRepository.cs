@@ -854,15 +854,30 @@ namespace AnnaHub.Core.Storage
             var sb = new StringBuilder();
             foreach (var seg in segments)
             {
+                if (seg == null) continue;
+                string? piece = null;
                 if (!string.IsNullOrEmpty(seg.Text))
                 {
-                    if (sb.Length > 0) sb.Append(' ');
-                    sb.Append(seg.Text);
+                    piece = seg.Text;
                 }
-                else if (!string.IsNullOrEmpty(seg.FileName))
+                else
+                {
+                    piece = (seg.Type ?? string.Empty).ToLowerInvariant() switch
+                    {
+                        "image" => "[图片]",
+                        "video" => "[视频]",
+                        "audio" => "[语音]",
+                        "face" => "[表情]",
+                        "forward" => "[聊天记录]",
+                        "file" => !string.IsNullOrEmpty(seg.FileName) ? $"[文件]{seg.FileName}" : "[文件]",
+                        _ => !string.IsNullOrEmpty(seg.FileName) ? seg.FileName : null
+                    };
+                }
+
+                if (!string.IsNullOrEmpty(piece))
                 {
                     if (sb.Length > 0) sb.Append(' ');
-                    sb.Append(seg.FileName);
+                    sb.Append(piece);
                 }
             }
 

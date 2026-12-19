@@ -719,18 +719,28 @@ namespace AnnaHub.Core.Adapters.Teams
             });
             if (proc == null) return null;
 
-            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
-            string stderr = await proc.StandardError.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
-            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            if (proc.ExitCode != 0)
+            try
             {
-                if (!string.IsNullOrWhiteSpace(stderr))
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                if (proc.ExitCode != 0)
                 {
-                    Console.WriteLine($"[Teams] rclone cat failed ({remoteTarget}): {stderr.Trim()}");
+                    if (!string.IsNullOrWhiteSpace(stderrTask.Result))
+                    {
+                        Console.WriteLine($"[Teams] rclone cat failed ({remoteTarget}): {stderrTask.Result.Trim()}");
+                    }
+                    return null;
                 }
+                return stdoutTask.Result;
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                Console.WriteLine($"[Teams] rclone cat timed out ({remoteTarget})");
                 return null;
             }
-            return stdout;
         }
 
         private async Task<Dictionary<string, string>> ListBridgeModtimesAsync(string relDir, CancellationToken ct)
@@ -762,9 +772,22 @@ namespace AnnaHub.Core.Adapters.Teams
             });
             if (proc == null) return result;
 
-            string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
-            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-            if (proc.ExitCode != 0) return result;
+            string stdout;
+            try
+            {
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                if (proc.ExitCode != 0) return result;
+                stdout = stdoutTask.Result;
+            }
+            catch (OperationCanceledException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                Console.WriteLine($"[Teams] rclone lsf timed out ({remoteTarget})");
+                return result;
+            }
 
             foreach (var line in stdout.Split('\n'))
             {
@@ -808,15 +831,26 @@ namespace AnnaHub.Core.Adapters.Teams
                     FileName = "rclone",
                     ArgumentList = { "--disable-http2", "copyto", tempFile, remoteTarget },
                     RedirectStandardError = true,
+                    RedirectStandardOutput = true,
                     UseShellExecute = false
                 });
                 if (proc != null)
                 {
-                    string stderr = await proc.StandardError.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
-                    await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
-                    if (proc.ExitCode != 0 && !string.IsNullOrWhiteSpace(stderr))
+                    try
                     {
-                        Console.WriteLine($"[Teams] rclone copyto failed ({remoteTarget}): {stderr.Trim()}");
+                        var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                        var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+                        await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                        await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                        if (proc.ExitCode != 0 && !string.IsNullOrWhiteSpace(stderrTask.Result))
+                        {
+                            Console.WriteLine($"[Teams] rclone copyto failed ({remoteTarget}): {stderrTask.Result.Trim()}");
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        try { proc.Kill(entireProcessTree: true); } catch { }
+                        Console.WriteLine($"[Teams] rclone copyto timed out ({remoteTarget})");
                     }
                 }
             }

@@ -357,6 +357,100 @@ namespace AnnaHub.Core.Hub
             return OkResponse(id, JToken.FromObject(page));
         }
 
+        public async Task<string?> RefreshMediaUrlAsync(
+            string? platform,
+            string? chatId,
+            string? messageId,
+            string? resourceId,
+            string kind,
+            CancellationToken ct = default)
+        {
+            string? inferredPlatform = platform;
+            if (string.IsNullOrWhiteSpace(inferredPlatform) && !string.IsNullOrWhiteSpace(chatId))
+            {
+                int colon = chatId.IndexOf(':');
+                if (colon > 0) inferredPlatform = chatId.Substring(0, colon);
+            }
+            if (string.IsNullOrWhiteSpace(inferredPlatform) && !string.IsNullOrWhiteSpace(messageId))
+            {
+                int colon = messageId.IndexOf(':');
+                if (colon > 0) inferredPlatform = messageId.Substring(0, colon);
+            }
+
+            if (string.IsNullOrWhiteSpace(inferredPlatform) || !_adapters.TryGetValue(inferredPlatform, out var adapter))
+            {
+                return null;
+            }
+
+            string normalizedKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
+            if (!string.IsNullOrWhiteSpace(messageId))
+            {
+                try
+                {
+                    var latest = await adapter.FetchMessageAsync(chatId ?? string.Empty, messageId, ct).ConfigureAwait(false);
+                    if (latest != null)
+                    {
+                        if (string.IsNullOrEmpty(latest.Platform)) latest.Platform = inferredPlatform;
+                        if (!string.IsNullOrEmpty(chatId)) latest.ChatId = chatId;
+                        await _repository.UpsertMessageAsync(latest, ct).ConfigureAwait(false);
+
+                        HubSegmentDto? match = null;
+                        if (latest.Segments != null)
+                        {
+                            foreach (var seg in latest.Segments)
+                            {
+                                if (seg == null) continue;
+                                bool typeOk = string.Equals(seg.Type, normalizedKind, StringComparison.OrdinalIgnoreCase);
+                                if (!typeOk) continue;
+                                if (!string.IsNullOrWhiteSpace(resourceId) &&
+                                    (string.Equals(seg.FileId, resourceId, StringComparison.Ordinal) ||
+                                     string.Equals(seg.FileName, resourceId, StringComparison.Ordinal)))
+                                {
+                                    match = seg;
+                                    break;
+                                }
+                                match ??= seg;
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(match?.Url) &&
+                            (match.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                             match.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            return match.Url;
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(match?.FileId))
+                        {
+                            resourceId = match.FileId;
+                        }
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(resourceId))
+            {
+                try
+                {
+                    string? resolved = await adapter.ResolveMediaUrlAsync(resourceId, ct).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(resolved) &&
+                        (resolved.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                         resolved.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return resolved;
+                    }
+                }
+                catch
+                {
+                }
+            }
+
+            return null;
+        }
+
         private async Task<HubResponse> HandleMessageGetAsync(string id, string? platform, JObject p, CancellationToken ct)
         {
             string plat = ResolvePlatform(platform, p);

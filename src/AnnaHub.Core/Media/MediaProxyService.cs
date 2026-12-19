@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,11 +13,18 @@ namespace AnnaHub.Core.Media
 {
     public sealed record MediaFileResult(string FilePath, string MimeType);
 
+    public sealed record MediaProxyResult(
+        MediaFileResult? File,
+        bool NeedsRefresh = false,
+        int UpstreamStatusCode = 0,
+        string? Error = null);
+
     public sealed class MediaProxyService
     {
         private readonly string _cacheDir;
         private readonly byte[] _hmacKey;
-        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(25) };
+        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(120) };
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
 
         public MediaProxyService(string cacheDir, string? signingSecret = null)
         {
@@ -109,7 +118,7 @@ namespace AnnaHub.Core.Media
             return new MediaFileResult(sourcePath, GuessMimeType(safeId));
         }
 
-        public async Task<MediaFileResult?> ProxyExternalMediaAsync(
+        public async Task<MediaProxyResult> ProxyExternalMediaAsync(
             string kind,
             string rawUrl,
             int? width = null,
@@ -119,7 +128,7 @@ namespace AnnaHub.Core.Media
                 !Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri) ||
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
             {
-                return null;
+                return new MediaProxyResult(null, Error: "Invalid upstream media URL");
             }
 
             string normalizedKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
@@ -128,84 +137,191 @@ namespace AnnaHub.Core.Media
 
             string outExt;
             string outMime;
+            string ffmpegFormat;
+            int ffmpegTimeoutSec;
             if (normalizedKind == "image")
             {
                 int w = width is > 0 and <= 2048 ? width.Value : 0;
                 outExt = w > 0 ? $".w{w}.jpg" : ".jpg";
                 outMime = "image/jpeg";
+                ffmpegFormat = "mjpeg";
+                ffmpegTimeoutSec = 45;
             }
             else if (normalizedKind == "audio")
             {
                 outExt = ".mp3";
                 outMime = "audio/mpeg";
+                ffmpegFormat = "mp3";
+                ffmpegTimeoutSec = 45;
             }
             else if (normalizedKind == "video")
             {
                 outExt = ".h264.mp4";
                 outMime = "video/mp4";
+                ffmpegFormat = "mp4";
+                ffmpegTimeoutSec = 180;
             }
             else
             {
-                return null;
+                return new MediaProxyResult(null, Error: $"Unsupported proxy kind: {normalizedKind}");
             }
 
             string outPath = Path.Combine(_cacheDir, $"proxy_{hash}{outExt}");
-            if (File.Exists(outPath))
+            if (IsNonEmptyFile(outPath))
             {
-                return new MediaFileResult(outPath, outMime);
+                return new MediaProxyResult(new MediaFileResult(outPath, outMime));
             }
 
-            if (!File.Exists(srcPath))
+            var gate = _locks.GetOrAdd($"{hash}:{outExt}", _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
+                if (IsNonEmptyFile(outPath))
+                {
+                    return new MediaProxyResult(new MediaFileResult(outPath, outMime));
+                }
+
+                string? upstreamMime = null;
+                if (!IsNonEmptyFile(srcPath))
+                {
+                    TryDeleteFile(srcPath);
+                    string tmpSrc = $"{srcPath}.{Guid.NewGuid():N}.tmp";
+                    try
+                    {
+                        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                        req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+                        using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                        int statusCode = (int)resp.StatusCode;
+                        if (!resp.IsSuccessStatusCode)
+                        {
+                            string errHeader = string.Empty;
+                            if (resp.Headers.TryGetValues("X-ErrNo", out var errs))
+                            {
+                                errHeader = $" X-ErrNo={string.Join(",", errs)}";
+                            }
+                            bool needsRefresh = resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
+                            Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} HTTP {statusCode}{errHeader}: {uri.Host}{uri.AbsolutePath}");
+                            return new MediaProxyResult(null, NeedsRefresh: needsRefresh, UpstreamStatusCode: statusCode, Error: $"Upstream HTTP {statusCode}{errHeader}");
+                        }
+
+                        upstreamMime = resp.Content.Headers.ContentType?.MediaType;
+                        await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+                        await using (var fs = File.Create(tmpSrc))
+                        {
+                            await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                        }
+
+                        if (!IsNonEmptyFile(tmpSrc))
+                        {
+                            TryDeleteFile(tmpSrc);
+                            Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} returned empty body: {uri.Host}{uri.AbsolutePath}");
+                            return new MediaProxyResult(null, NeedsRefresh: true, Error: "Upstream returned empty body");
+                        }
+
+                        File.Move(tmpSrc, srcPath, overwrite: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        TryDeleteFile(tmpSrc);
+                        Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} download error: {ex.Message}");
+                        return new MediaProxyResult(null, Error: $"Upstream download failed: {ex.Message}");
+                    }
+                }
+
+                string tmpOut = $"{outPath}.{Guid.NewGuid():N}.tmp";
+                string ffmpegArgs = normalizedKind switch
+                {
+                    "image" when width is > 0 and <= 2048 =>
+                        $"-y -i \"{srcPath}\" -vf \"scale={width.Value}:-1\" -frames:v 1 -q:v 4 -f {ffmpegFormat} \"{tmpOut}\"",
+                    "image" =>
+                        $"-y -i \"{srcPath}\" -frames:v 1 -q:v 3 -f {ffmpegFormat} \"{tmpOut}\"",
+                    "audio" =>
+                        $"-y -i \"{srcPath}\" -vn -ar 24000 -ac 1 -b:a 48k -f {ffmpegFormat} \"{tmpOut}\"",
+                    "video" =>
+                        $"-y -i \"{srcPath}\" -vf \"scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2\" -c:v libx264 -preset veryfast -crf 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f {ffmpegFormat} \"{tmpOut}\"",
+                    _ => string.Empty
+                };
+
                 try
                 {
-                    using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-                    req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
-                    using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                    if (!resp.IsSuccessStatusCode) return null;
+                    if (!string.IsNullOrEmpty(ffmpegArgs))
+                    {
+                        var (ok, stderr) = await TryRunFfmpegAsync(ffmpegArgs, TimeSpan.FromSeconds(ffmpegTimeoutSec), ct).ConfigureAwait(false);
+                        if (ok && IsNonEmptyFile(tmpOut))
+                        {
+                            File.Move(tmpOut, outPath, overwrite: true);
+                            return new MediaProxyResult(new MediaFileResult(outPath, outMime));
+                        }
 
-                    await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                    await using var fs = File.Create(srcPath);
-                    await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                        TryDeleteFile(tmpOut);
+                        Console.WriteLine($"[MediaProxy] FFmpeg {normalizedKind} failed: {TrimForLog(stderr)}");
+                        if (normalizedKind == "video")
+                        {
+                            return new MediaProxyResult(null, Error: "Video transcode failed");
+                        }
+                    }
                 }
                 catch
                 {
-                    if (File.Exists(srcPath)) try { File.Delete(srcPath); } catch { }
-                    return null;
+                    TryDeleteFile(tmpOut);
+                    throw;
                 }
+
+                if (normalizedKind != "video" && IsNonEmptyFile(srcPath))
+                {
+                    string fallbackMime = !string.IsNullOrWhiteSpace(upstreamMime) ? upstreamMime : outMime;
+                    return new MediaProxyResult(new MediaFileResult(srcPath, fallbackMime));
+                }
+
+                return new MediaProxyResult(null, Error: "Transcoded output unavailable");
             }
-
-            string ffmpegArgs = normalizedKind switch
+            finally
             {
-                "image" when width is > 0 and <= 2048 =>
-                    $"-y -i \"{srcPath}\" -vf \"scale={width.Value}:-1\" -frames:v 1 -q:v 4 \"{outPath}\"",
-                "image" =>
-                    $"-y -i \"{srcPath}\" -frames:v 1 -q:v 3 \"{outPath}\"",
-                "audio" =>
-                    $"-y -i \"{srcPath}\" -vn -ar 24000 -ac 1 -b:a 48k \"{outPath}\"",
-                "video" =>
-                    $"-y -i \"{srcPath}\" -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k \"{outPath}\"",
-                _ => string.Empty
-            };
-
-            if (!string.IsNullOrEmpty(ffmpegArgs))
-            {
-                await TryRunFfmpegAsync(ffmpegArgs, ct).ConfigureAwait(false);
+                gate.Release();
             }
-
-            if (File.Exists(outPath) && new FileInfo(outPath).Length > 0)
-            {
-                return new MediaFileResult(outPath, outMime);
-            }
-
-            return File.Exists(srcPath) ? new MediaFileResult(srcPath, "application/octet-stream") : null;
         }
 
-        private static async Task TryRunFfmpegAsync(string args, CancellationToken ct)
+        private static bool IsNonEmptyFile(string path)
         {
             try
             {
-                using var proc = Process.Start(new ProcessStartInfo
+                return File.Exists(path) && new FileInfo(path).Length > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch
+            {
+            }
+        }
+
+        private static string TrimForLog(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return "(no stderr)";
+            string trimmed = value.Trim();
+            return trimmed.Length > 400 ? trimmed.Substring(trimmed.Length - 400) : trimmed;
+        }
+
+        private static async Task<(bool Ok, string Stderr)> TryRunFfmpegAsync(string args, CancellationToken ct)
+            => await TryRunFfmpegAsync(args, TimeSpan.FromSeconds(120), ct).ConfigureAwait(false);
+
+        private static async Task<(bool Ok, string Stderr)> TryRunFfmpegAsync(string args, TimeSpan timeout, CancellationToken ct)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(timeout);
+            Process? proc = null;
+            try
+            {
+                proc = Process.Start(new ProcessStartInfo
                 {
                     FileName = "ffmpeg",
                     Arguments = args,
@@ -213,14 +329,30 @@ namespace AnnaHub.Core.Media
                     RedirectStandardOutput = true,
                     UseShellExecute = false
                 });
-                if (proc != null)
+                if (proc == null)
                 {
-                    await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    return (false, "ffmpeg process failed to start");
                 }
+
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync(timeoutCts.Token);
+                var stderrTask = proc.StandardError.ReadToEndAsync(timeoutCts.Token);
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
+                return (proc.ExitCode == 0, stderrTask.Result);
             }
-            catch
+            catch (OperationCanceledException)
             {
-                // FFmpeg not installed or failed; caller falls back to original file
+                try { proc?.Kill(entireProcessTree: true); } catch { }
+                return (false, ct.IsCancellationRequested ? "client canceled transcode" : $"ffmpeg timed out after {timeout.TotalSeconds:0}s");
+            }
+            catch (Exception ex)
+            {
+                try { proc?.Kill(entireProcessTree: true); } catch { }
+                return (false, ex.Message);
+            }
+            finally
+            {
+                proc?.Dispose();
             }
         }
 

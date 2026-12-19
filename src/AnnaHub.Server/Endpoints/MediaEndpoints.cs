@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using AnnaHub.Core.Hub;
 using AnnaHub.Core.Media;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -14,7 +15,8 @@ namespace AnnaHub.Server.Endpoints
             endpoints.MapGet("/media/proxy/{kind}", async (
                 string kind,
                 HttpContext context,
-                MediaProxyService mediaService) =>
+                MediaProxyService mediaService,
+                HubRouterService router) =>
             {
                 string? rawUrl = context.Request.Query["url"].ToString();
                 if (string.IsNullOrWhiteSpace(rawUrl))
@@ -24,12 +26,29 @@ namespace AnnaHub.Server.Endpoints
 
                 int? width = int.TryParse(context.Request.Query["w"].ToString(), out int w) ? w : null;
                 var result = await mediaService.ProxyExternalMediaAsync(kind, rawUrl, width, context.RequestAborted).ConfigureAwait(false);
-                if (result == null)
+                if (result.File == null && result.NeedsRefresh)
                 {
-                    return Results.NotFound();
+                    string? platform = context.Request.Query["platform"].ToString();
+                    string? chatId = context.Request.Query["chat_id"].ToString();
+                    string? msgId = context.Request.Query["msg_id"].ToString();
+                    string? fileId = context.Request.Query["file_id"].ToString();
+                    if (!string.IsNullOrWhiteSpace(msgId) || !string.IsNullOrWhiteSpace(fileId))
+                    {
+                        string? freshUrl = await router.RefreshMediaUrlAsync(platform, chatId, msgId, fileId, kind, context.RequestAborted).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(freshUrl) && !string.Equals(freshUrl, rawUrl, StringComparison.Ordinal))
+                        {
+                            result = await mediaService.ProxyExternalMediaAsync(kind, freshUrl, width, context.RequestAborted).ConfigureAwait(false);
+                        }
+                    }
                 }
 
-                return Results.File(result.FilePath, result.MimeType, enableRangeProcessing: true);
+                if (result.File == null)
+                {
+                    int statusCode = result.UpstreamStatusCode is 400 or 403 or 404 or 410 ? 502 : (result.UpstreamStatusCode > 0 ? 502 : 404);
+                    return Results.Json(new { error = result.Error ?? "Media proxy failed" }, statusCode: statusCode);
+                }
+
+                return Results.File(result.File.FilePath, result.File.MimeType, enableRangeProcessing: true);
             });
 
             endpoints.MapGet("/media/{mediaId}", async (
