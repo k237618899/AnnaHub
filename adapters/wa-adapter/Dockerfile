@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY go.mod ./
 COPY main.go ./
 
-RUN go mod tidy && CGO_ENABLED=1 GOOS=linux go build -trimpath -o /out/wa-adapter .
+RUN go get go.mau.fi/whatsmeow@latest && go mod tidy && CGO_ENABLED=1 GOOS=linux go build -trimpath -o /out/wa-adapter .
 
 FROM debian:bookworm-slim
 WORKDIR /app
