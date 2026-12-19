@@ -26,28 +26,33 @@ namespace AnnaHub.Core.Adapters.Teams
         private static readonly Regex HtmlTagRegex = new(@"<[^>]+>", RegexOptions.Compiled);
         private static readonly Regex OneOnOneChatRegex = new(@"^19:([0-9a-fA-F-]{36})_([0-9a-fA-F-]{36})@unq\.gbl\.spaces$", RegexOptions.Compiled);
 
+        // Full QQ face -> Unicode emoji mapping aligned with tools/teams-bridge/teams_bridge.py.
         private static readonly Dictionary<int, string> QqFaceEmojiMap = new()
         {
-            [0] = "😮",
-            [1] = "😖",
-            [2] = "😍",
-            [4] = "😎",
-            [5] = "😭",
-            [6] = "😳",
-            [12] = "调皮😜",
-            [13] = "😁",
-            [14] = "🙂",
-            [21] = "😄",
-            [66] = "💓",
-            [76] = "👍",
-            [77] = "👎",
-            [78] = "🤝",
-            [79] = "✌️",
-            [175] = "😍",
-            [176] = "😡",
-            [182] = "😂",
-            [282] = "🫡",
-            [311] = "🤯"
+            [0] = "😮", [1] = "😣", [2] = "😍", [3] = "😳", [4] = "😎", [5] = "😭", [6] = "☺️",
+            [7] = "🤐", [8] = "😴", [9] = "😭", [10] = "😳", [11] = "😡", [12] = "😜", [13] = "😁",
+            [14] = "🙂", [15] = "😞", [16] = "😎", [18] = "😫", [19] = "🤮", [20] = "🤭", [21] = "😊",
+            [22] = "🙄", [23] = "😤", [24] = "😋", [25] = "😪", [26] = "😨", [27] = "😓", [28] = "😄",
+            [29] = "😌", [30] = "😤", [31] = "🤬", [32] = "❓", [33] = "🤫", [34] = "😵", [35] = "😖",
+            [36] = "💀", [37] = "🔨", [38] = "👋", [39] = "😅", [40] = "🤧", [41] = "💣", [42] = "💩",
+            [43] = "🐛", [46] = "🐷", [49] = "🤗", [50] = "🥺", [53] = "🍰", [54] = "⚡", [55] = "💣",
+            [56] = "🔪", [57] = "⚽", [59] = "💩", [60] = "☕", [61] = "🍚", [63] = "🌹", [64] = "🥀",
+            [66] = "❤️", [67] = "💔", [69] = "🎁", [74] = "☀️", [75] = "🌙", [76] = "👍", [77] = "👎",
+            [78] = "🤝", [79] = "✌️", [85] = "💋", [86] = "😖", [89] = "🍉", [96] = "😰", [97] = "😅",
+            [98] = "🤧", [99] = "👏", [100] = "😳", [101] = "😏", [102] = "😤", [103] = "😤", [104] = "🥱",
+            [105] = "😒", [106] = "🥺", [107] = "🥹", [108] = "😈", [109] = "😘", [110] = "😨", [111] = "🥺",
+            [112] = "🔪", [113] = "🍺", [114] = "🏀", [115] = "🏓", [116] = "💋", [118] = "🙏", [119] = "😏",
+            [120] = "✊", [121] = "🤞", [122] = "🤟", [123] = "🙅", [124] = "👌", [125] = "🥰", [126] = "😡",
+            [127] = "💫", [128] = "🙇", [129] = "👀", [136] = "🎊", [137] = "🧨", [138] = "🏮", [140] = "🎤",
+            [144] = "🎉", [145] = "🙏", [146] = "💢", [147] = "🍭", [148] = "🍼", [151] = "✈️", [158] = "💵",
+            [168] = "💊", [169] = "🔫", [171] = "🍵", [172] = "😜", [173] = "😭", [174] = "😒", [175] = "😏",
+            [176] = "🤓", [177] = "😵", [178] = "😜", [179] = "🤩", [180] = "😳", [181] = "😏", [182] = "😂",
+            [183] = "🧐", [185] = "🐴", [187] = "👻", [190] = "🌹", [192] = "🧧", [193] = "😊", [201] = "👍",
+            [203] = "🤗", [212] = "😳", [262] = "😨", [264] = "🤦", [265] = "🙄", [266] = "🤭", [267] = "🙏",
+            [268] = "❓", [270] = "😏", [271] = "😭", [272] = "😴", [277] = "🐶", [281] = "😒", [282] = "🤝",
+            [284] = "😢", [285] = "🥰", [287] = "🥳", [289] = "🤩", [293] = "🐟", [294] = "🙏", [297] = "🙏",
+            [298] = "💪", [299] = "🥹", [305] = "🥳", [306] = "🫶", [307] = "🫡", [311] = "🤯", [312] = "🥳",
+            [314] = "🧐", [317] = "🫥", [318] = "🥹", [319] = "🫠", [320] = "🫣", [324] = "🫠", [326] = "🤐"
         };
 
         private readonly string _bridgeRoot;
@@ -133,7 +138,17 @@ namespace AnnaHub.Core.Adapters.Teams
             string nativeChatId = StripPrefix(chatId);
             string msgId = clientMsgId ?? $"teams:outbox:{Guid.NewGuid():N}";
             var graphBody = await BuildGraphBodyAsync(segments, ct).ConfigureAwait(false);
-            string plainText = string.Concat(segments.Where(s => s.Type == "text").Select(s => s.Text ?? string.Empty));
+            string plainText = string.Concat(segments.Select(s =>
+            {
+                if (s == null) return string.Empty;
+                if (s.Type == "text") return s.Text ?? string.Empty;
+                if (s.Type == "face")
+                {
+                    string rawFace = !string.IsNullOrEmpty(s.TargetId) ? s.TargetId : (s.Text ?? string.Empty);
+                    return int.TryParse(rawFace, out int fid) ? MapQqFaceToEmoji(fid) : $"[表情:{rawFace}]";
+                }
+                return string.Empty;
+            }));
 
             var outboxItem = new JObject
             {
@@ -262,9 +277,21 @@ namespace AnnaHub.Core.Adapters.Teams
                 {
                     html.Append(WebUtility.HtmlEncode(seg.Text ?? string.Empty));
                 }
-                else if (seg.Type == "face" && int.TryParse(seg.Text, out int faceId))
+                else if (seg.Type == "face")
                 {
-                    html.Append(WebUtility.HtmlEncode(MapQqFaceToEmoji(faceId)));
+                    string rawFace = !string.IsNullOrEmpty(seg.TargetId) ? seg.TargetId : (seg.Text ?? string.Empty);
+                    if (int.TryParse(rawFace, out int faceId))
+                    {
+                        html.Append(WebUtility.HtmlEncode(MapQqFaceToEmoji(faceId)));
+                    }
+                    else if (!string.IsNullOrEmpty(rawFace))
+                    {
+                        html.Append(WebUtility.HtmlEncode(rawFace));
+                    }
+                    else
+                    {
+                        html.Append("[表情]");
+                    }
                 }
                 else if (seg.Type == "image" && !string.IsNullOrEmpty(seg.Url))
                 {

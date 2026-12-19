@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -14,6 +15,7 @@ namespace AnnaHub.Core.Media
     {
         private readonly string _cacheDir;
         private readonly byte[] _hmacKey;
+        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(25) };
 
         public MediaProxyService(string cacheDir, string? signingSecret = null)
         {
@@ -105,6 +107,98 @@ namespace AnnaHub.Core.Media
             }
 
             return new MediaFileResult(sourcePath, GuessMimeType(safeId));
+        }
+
+        public async Task<MediaFileResult?> ProxyExternalMediaAsync(
+            string kind,
+            string rawUrl,
+            int? width = null,
+            CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(rawUrl) ||
+                !Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri) ||
+                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+            {
+                return null;
+            }
+
+            string normalizedKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
+            string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawUrl))).ToLowerInvariant();
+            string srcPath = Path.Combine(_cacheDir, $"proxy_{hash}.src");
+
+            string outExt;
+            string outMime;
+            if (normalizedKind == "image")
+            {
+                int w = width is > 0 and <= 2048 ? width.Value : 0;
+                outExt = w > 0 ? $".w{w}.jpg" : ".jpg";
+                outMime = "image/jpeg";
+            }
+            else if (normalizedKind == "audio")
+            {
+                outExt = ".mp3";
+                outMime = "audio/mpeg";
+            }
+            else if (normalizedKind == "video")
+            {
+                outExt = ".h264.mp4";
+                outMime = "video/mp4";
+            }
+            else
+            {
+                return null;
+            }
+
+            string outPath = Path.Combine(_cacheDir, $"proxy_{hash}{outExt}");
+            if (File.Exists(outPath))
+            {
+                return new MediaFileResult(outPath, outMime);
+            }
+
+            if (!File.Exists(srcPath))
+            {
+                try
+                {
+                    using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                    req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+                    using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    if (!resp.IsSuccessStatusCode) return null;
+
+                    await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                    await using var fs = File.Create(srcPath);
+                    await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    if (File.Exists(srcPath)) try { File.Delete(srcPath); } catch { }
+                    return null;
+                }
+            }
+
+            string ffmpegArgs = normalizedKind switch
+            {
+                "image" when width is > 0 and <= 2048 =>
+                    $"-y -i \"{srcPath}\" -vf \"scale={width.Value}:-1\" -frames:v 1 -q:v 4 \"{outPath}\"",
+                "image" =>
+                    $"-y -i \"{srcPath}\" -frames:v 1 -q:v 3 \"{outPath}\"",
+                "audio" =>
+                    $"-y -i \"{srcPath}\" -vn -ar 24000 -ac 1 -b:a 48k \"{outPath}\"",
+                "video" =>
+                    $"-y -i \"{srcPath}\" -c:v libx264 -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k \"{outPath}\"",
+                _ => string.Empty
+            };
+
+            if (!string.IsNullOrEmpty(ffmpegArgs))
+            {
+                await TryRunFfmpegAsync(ffmpegArgs, ct).ConfigureAwait(false);
+            }
+
+            if (File.Exists(outPath) && new FileInfo(outPath).Length > 0)
+            {
+                return new MediaFileResult(outPath, outMime);
+            }
+
+            return File.Exists(srcPath) ? new MediaFileResult(srcPath, "application/octet-stream") : null;
         }
 
         private static async Task TryRunFfmpegAsync(string args, CancellationToken ct)

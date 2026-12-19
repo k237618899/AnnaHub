@@ -11,6 +11,27 @@ namespace AnnaHub.Server.Endpoints
     {
         public static IEndpointRouteBuilder MapMediaEndpoints(this IEndpointRouteBuilder endpoints)
         {
+            endpoints.MapGet("/media/proxy/{kind}", async (
+                string kind,
+                HttpContext context,
+                MediaProxyService mediaService) =>
+            {
+                string? rawUrl = context.Request.Query["url"].ToString();
+                if (string.IsNullOrWhiteSpace(rawUrl))
+                {
+                    return Results.BadRequest(new { error = "url query parameter is required" });
+                }
+
+                int? width = int.TryParse(context.Request.Query["w"].ToString(), out int w) ? w : null;
+                var result = await mediaService.ProxyExternalMediaAsync(kind, rawUrl, width, context.RequestAborted).ConfigureAwait(false);
+                if (result == null)
+                {
+                    return Results.NotFound();
+                }
+
+                return Results.File(result.FilePath, result.MimeType, enableRangeProcessing: true);
+            });
+
             endpoints.MapGet("/media/{mediaId}", async (
                 string mediaId,
                 HttpContext context,
