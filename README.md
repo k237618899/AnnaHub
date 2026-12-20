@@ -1,0 +1,127 @@
+# AnnaHub
+
+**AnnaHub** 是為 [AnnaMessagerNext](https://github.com/k237618899/AnnaMessager) 打造的獨立多 IM 聚合後端閘道（C# / .NET 10 + PostgreSQL 19 + FFmpeg NVENC + Sidecars）。
+
+透過 **單一 WebSocket（`/ws`）** 與 **HTTP 媒體代理（`/media`）**，讓 Windows 10 Mobile（Lumia 950 XL）、Android 傳統翻蓋機（Sharp SH-02L）與桌面端只需維持一條連線，即可統一收發 **QQ（OneBot 11）**、**Microsoft Teams** 與 **WhatsApp（`whatsmeow`）** 的訊息、目錄與歷史紀錄。
+
+---
+
+## 目前已支援平台
+
+| 平台 | 整合方式 | 狀態 | 特色 |
+|---|---|---|---|
+| **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新 |
+| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（`--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
+| **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息 |
+| **LINE** | Rust Sidecar（`line-rs`） | ⏳ 計畫中 | 預留 `/internal/adapter` 協議 |
+
+---
+
+## 核心功能
+
+- **統一 WebSocket 協議（`/ws`）**：單連線 RPC + 推播事件（`message.created`、`chat.updated`、`platform.status`），內建 `outcome.Inserted` 去重與 `message.synced` 靜音歷史同步，避免重啟或歷史回填時狂發通知。
+- **PostgreSQL 19 持久化存儲**：`hub_chats`、`hub_messages`（`JSONB` segments + `pg_trgm` 搜尋）、`hub_contacts`、`hub_groups`、`hub_adapters`（AES-GCM 加密設定）。
+- **媒體快取與 GPU 硬體轉碼代理（`/media`）**：
+  - `/media/upload` 與 `/media/{mediaId}` 使用持久化 Docker Volume（`media_cache:/app/media-cache`），重啟／重建容器不遺失圖片。
+  - `/media/proxy/{kind}`（`image` / `audio` / `video`）支援 **NVIDIA Quadro / CUDA + `h264_nvenc`** 自動偵測與 `libx264` CPU 自動回退，輸出 WP10M 相容的 H.264 `Constrained Baseline` + `yuv420p` + `+faststart` MP4。
+  - 內建 per-hash 鎖與 `.tmp` 原子寫入，上游 `400/403/404/410`（如 QQ `rkey` 過期）時支援依 `chat_id`/`msg_id`/`file_id` 自動刷新重試。
+  - 內建 TTL（預設 72 小時）與容量上限 LRU 清理（預設 512 MB）。
+- **Web 管理後台（`/setup`）**：
+  - 預設限制內網存取（`ADMIN_ALLOW_LAN_ONLY=true`），支援管理員密碼登入與 WebAuthn Passkey。
+  - 動態管理 QQ / Teams / WhatsApp 帳號、即時狀態徽章、WhatsApp PNG QR 掃碼與自動輪詢。
+
+---
+
+## 快速部署（Docker Compose）
+
+### 1. 取得程式碼
+
+```bash
+git clone https://github.com/k237618899/AnnaHub.git
+cd AnnaHub
+```
+
+### 2. 建立本地設定 `docker-compose.override.yml`（已加入 `.gitignore`）
+
+將密碼、金鑰與（選用）NVIDIA GPU 掛載放在 `docker-compose.override.yml`，避免日後 `git pull` / `git reset --hard` 覆蓋：
+
+```yaml
+services:
+  annahub:
+    runtime: nvidia # 若無 NVIDIA GPU 請移除此行與 deploy 區塊
+    environment:
+      ADMIN_PASSWORD: "change-me-admin-password"
+      ANNAHUB_SESSION_SECRET: "change-me-session-secret"
+      ANNAHUB_SECRET_KEY: "change-me-encryption-key"
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,video,utility"
+      ANNAHUB_HWACCEL: "auto"            # auto | nvenc | cpu
+      ANNAHUB_MEDIA_CACHE_MAX_MB: "512"
+      ANNAHUB_MEDIA_CACHE_TTL_HOURS: "72"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, video]
+```
+
+> 若要啟用 Microsoft Teams `rclone` 模式，請先在宿主機完成 `rclone config`，`docker-compose.yml` 已將 `/root/.config/rclone` 掛載進容器。
+
+### 3. 啟動服務
+
+```bash
+# 僅啟動 PostgreSQL + AnnaHub (QQ / Teams)
+docker compose up -d --build
+
+# 一併啟動 WhatsApp Sidecar (whatsmeow)
+docker compose --profile whatsapp up -d --build
+```
+
+### 4. 後台設定與配對
+
+1. 瀏覽器開啟 `http://<SERVER_IP>:5100/setup/` 並使用 `ADMIN_PASSWORD` 登入。
+2. 在 **Configure QQ / Teams** 區塊填入連線設定並啟用。
+3. 若啟用 WhatsApp，在 **Configured Adapters** 的 **WhatsApp** 卡片點 **QR**（若已逾時則點 **Reconnect**，系統會自動產生全新 QR 並輪詢），用手機 WhatsApp 掃碼即可完成配對。
+
+---
+
+## 常用環境變數
+
+| 變數名稱 | 預設值 | 說明 |
+|---|---|---|
+| `ADMIN_PASSWORD` | _(空)_ | `/setup` 後台初始化管理員密碼 |
+| `ANNAHUB_SESSION_SECRET` | _(自動產生)_ | 後台登入 Cookie 簽章金鑰 |
+| `ANNAHUB_SECRET_KEY` | `annahub-dev-secret-key-change-me` | 加密資料庫內 Adapter 設定的金鑰（務必固定） |
+| `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` Sidecar 共用權杖（選填） |
+| `ANNAHUB_HWACCEL` | `auto` | 影片轉碼硬體加速模式：`auto`、`nvenc`、`cpu` |
+| `ANNAHUB_MEDIA_CACHE_MAX_MB` | `512` | `/app/media-cache` LRU 容量上限（MB） |
+| `ANNAHUB_MEDIA_CACHE_TTL_HOURS` | `72` | 媒體快取檔案保留時間（小時） |
+
+---
+
+## 專案結構
+
+```text
+AnnaHub/
+├── src/
+│   ├── AnnaHub.Contracts/      # netstandard1.4 共享 DTO（與 AnnaMessagerNext 同步）
+│   ├── AnnaHub.Core/           # Hub 路由、PostgreSQL 儲存、媒體代理、QQ / Teams Adapter
+│   └── AnnaHub.Server/         # ASP.NET Core 服務、WS / HTTP 端點、/setup 後台 UI
+├── adapters/
+│   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
+├── tests/
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 18 項全數通過）
+└── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
+```
+
+## 測試
+
+```bash
+dotnet test tests/AnnaHub.Tests/AnnaHub.Tests.csproj -c Release
+```
+
+## 授權條款
+
+本專案採用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 授權。
