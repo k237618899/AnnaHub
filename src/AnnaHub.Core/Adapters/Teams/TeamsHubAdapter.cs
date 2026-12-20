@@ -553,6 +553,7 @@ namespace AnnaHub.Core.Adapters.Teams
 
                     string title = _chatTitles[chatId];
                     HubMessageDto? latestMsg = null;
+                    int chatNewMsgs = 0;
 
                     foreach (var mo in sortedMsgs)
                     {
@@ -596,8 +597,8 @@ namespace AnnaHub.Core.Adapters.Teams
                         string seenKey = $"{nativeChatId}:{rawMid}";
                         if (_seenMessageKeys.Add(seenKey))
                         {
-                            await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
-                            if (_initialized)
+                            var outcome = await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
+                            if (_initialized && outcome.Inserted)
                             {
                                 EventReceived?.Invoke(this, new HubAdapterEvent
                                 {
@@ -607,11 +608,12 @@ namespace AnnaHub.Core.Adapters.Teams
                                     Data = JToken.FromObject(dto)
                                 });
                                 newMsgCount++;
+                                chatNewMsgs++;
                             }
                         }
                     }
 
-                    if (latestMsg != null)
+                    if (latestMsg != null && (!_initialized || chatNewMsgs > 0))
                     {
                         string preview = latestMsg.Segments.FirstOrDefault()?.Text ?? string.Empty;
                         if (!isOneOnOne && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(latestMsg.SenderName))

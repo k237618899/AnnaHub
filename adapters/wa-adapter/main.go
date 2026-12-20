@@ -137,6 +137,7 @@ type Bridge struct {
 	status     string
 	qrDataURI  string
 	groupNames map[string]string
+	pushNames  map[string]string
 
 	waMu     sync.Mutex
 	waCancel context.CancelFunc
@@ -186,6 +187,7 @@ func main() {
 		httpClient:   &http.Client{Timeout: 60 * time.Second},
 		status:       "Connecting",
 		groupNames:   make(map[string]string),
+		pushNames:    make(map[string]string),
 		appCtx:       ctx,
 	}
 
@@ -426,8 +428,14 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 	case *events.PushNameSetting:
 		b.emitStatus("Connected", "")
 
+	case *events.OfflineSyncCompleted:
+		go b.syncDirectory(ctx)
+
 	case *events.Message:
-		msg := b.convertMessage(ctx, evt.Info, evt.Message)
+		if evt.Info.PushName != "" && !evt.Info.IsFromMe {
+			b.rememberPushName(evt.Info.Sender, evt.Info.PushName)
+		}
+		msg := b.convertMessage(ctx, evt.Info, evt.Message, false)
 		if msg == nil {
 			return
 		}
@@ -436,6 +444,19 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 	case *events.HistorySync:
 		if evt.Data == nil {
 			return
+		}
+		for _, pn := range evt.Data.GetPushnames() {
+			id := strings.TrimSpace(pn.GetID())
+			name := strings.TrimSpace(pn.GetPushname())
+			if id != "" && name != "" {
+				if j, err := types.ParseJID(id); err == nil {
+					b.rememberPushName(j, name)
+				} else {
+					b.statusMu.Lock()
+					b.pushNames[id] = name
+					b.statusMu.Unlock()
+				}
+			}
 		}
 		for _, conv := range evt.Data.GetConversations() {
 			chatJIDStr := conv.GetID()
@@ -461,6 +482,10 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 						senderJID = pj
 					}
 				}
+				ts := time.Unix(int64(webMsg.GetMessageTimestamp()), 0)
+				if pn := strings.TrimSpace(webMsg.GetPushName()); pn != "" && !key.GetFromMe() {
+					b.rememberPushName(senderJID, pn)
+				}
 				info := types.MessageInfo{
 					MessageSource: types.MessageSource{
 						Chat:     chatJID,
@@ -469,20 +494,25 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 						IsGroup:  isGroup,
 					},
 					ID:        types.MessageID(key.GetID()),
-					Timestamp: time.Unix(int64(webMsg.GetMessageTimestamp()), 0),
+					Timestamp: ts,
 					PushName:  webMsg.GetPushName(),
 				}
-				converted := b.convertMessage(ctx, info, webMsg.GetMessage())
+				skipMedia := time.Since(ts) > 24*time.Hour
+				converted := b.convertMessage(ctx, info, webMsg.GetMessage(), skipMedia)
 				if converted == nil {
 					continue
 				}
-				b.emitEvent("message.created", converted.Timestamp, converted)
+				b.emitEvent("message.synced", converted.Timestamp, converted)
 				if latest == nil || converted.Timestamp >= latest.Timestamp {
 					latest = converted
 				}
 			}
 			if latest != nil {
-				title := b.resolveChatTitle(chatJID, chatTitle, latest.SenderName)
+				fallbackName := ""
+				if !latest.IsOutgoing {
+					fallbackName = latest.SenderName
+				}
+				title := b.resolveChatTitle(chatJID, chatTitle, fallbackName)
 				b.emitEvent("chat.updated", latest.Timestamp, HubChat{
 					Platform:           platformID,
 					ChatID:             latest.ChatID,
@@ -494,12 +524,72 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 				})
 			}
 		}
+		go b.syncDirectory(ctx)
 	}
+}
+
+func (b *Bridge) rememberPushName(jid types.JID, name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	clean := jid.ToNonAD()
+	b.statusMu.Lock()
+	b.pushNames[clean.String()] = name
+	if clean.User != "" {
+		b.pushNames[clean.User] = name
+	}
+	b.statusMu.Unlock()
+}
+
+func (b *Bridge) lookupPushName(jid types.JID) string {
+	clean := jid.ToNonAD()
+	b.statusMu.RLock()
+	defer b.statusMu.RUnlock()
+	if n := b.pushNames[clean.String()]; n != "" {
+		return n
+	}
+	if clean.User != "" {
+		if n := b.pushNames[clean.User]; n != "" {
+			return n
+		}
+	}
+	return ""
+}
+
+func (b *Bridge) resolveMentions(ctx context.Context, text string, ci *waE2E.ContextInfo) string {
+	if text == "" || ci == nil || !strings.Contains(text, "@") {
+		return text
+	}
+	for _, rawJID := range ci.GetMentionedJID() {
+		j, err := types.ParseJID(rawJID)
+		if err != nil || j.User == "" {
+			continue
+		}
+		name := b.lookupPushName(j)
+		if name == "" {
+			if c, err := b.client.Store.Contacts.GetContact(ctx, j.ToNonAD()); err == nil && c.Found {
+				if c.FullName != "" {
+					name = c.FullName
+				} else if c.PushName != "" {
+					name = c.PushName
+				}
+			}
+		}
+		if name != "" {
+			text = strings.ReplaceAll(text, "@"+j.User, "@"+name)
+		}
+	}
+	return text
 }
 
 func (b *Bridge) emitMessageAndChat(msg *HubMessage, chatJID types.JID) {
 	b.emitEvent("message.created", msg.Timestamp, msg)
-	title := b.resolveChatTitle(chatJID, "", msg.SenderName)
+	fallbackName := ""
+	if !msg.IsOutgoing {
+		fallbackName = msg.SenderName
+	}
+	title := b.resolveChatTitle(chatJID, "", fallbackName)
 	preview := previewOf(msg.Segments)
 	if chatJID.Server == types.GroupServer && msg.SenderName != "" && preview != "" {
 		preview = msg.SenderName + ": " + preview
@@ -515,7 +605,7 @@ func (b *Bridge) emitMessageAndChat(msg *HubMessage, chatJID types.JID) {
 	})
 }
 
-func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *waE2E.Message) *HubMessage {
+func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *waE2E.Message, skipMediaDownload bool) *HubMessage {
 	if m == nil || info.Chat.Server == types.BroadcastServer {
 		return nil
 	}
@@ -529,38 +619,50 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 
 	case m.GetExtendedTextMessage() != nil:
 		ext := m.GetExtendedTextMessage()
+		ci := ext.GetContextInfo()
 		if ext.GetText() != "" {
-			segs = append(segs, HubSegment{Type: "text", Text: ext.GetText()})
+			segs = append(segs, HubSegment{Type: "text", Text: b.resolveMentions(ctx, ext.GetText(), ci)})
 		}
-		if ci := ext.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+		if ci != nil && ci.GetStanzaID() != "" {
 			replyTo = "whatsapp:" + ci.GetStanzaID()
 		}
 
 	case m.GetImageMessage() != nil:
 		img := m.GetImageMessage()
-		if ci := img.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+		ci := img.GetContextInfo()
+		if ci != nil && ci.GetStanzaID() != "" {
 			replyTo = "whatsapp:" + ci.GetStanzaID()
 		}
-		url := b.downloadAndUploadMedia(ctx, img, "image.jpg", img.GetMimetype())
-		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: img.GetMimetype(), Text: img.GetCaption()})
+		url := ""
+		if !skipMediaDownload {
+			url = b.downloadAndUploadMedia(ctx, img, "image.jpg", img.GetMimetype())
+		}
+		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: img.GetMimetype(), Text: b.resolveMentions(ctx, img.GetCaption(), ci)})
 		if img.GetCaption() != "" {
-			segs = append(segs, HubSegment{Type: "text", Text: img.GetCaption()})
+			segs = append(segs, HubSegment{Type: "text", Text: b.resolveMentions(ctx, img.GetCaption(), ci)})
 		}
 
 	case m.GetVideoMessage() != nil:
 		vid := m.GetVideoMessage()
-		if ci := vid.GetContextInfo(); ci != nil && ci.GetStanzaID() != "" {
+		ci := vid.GetContextInfo()
+		if ci != nil && ci.GetStanzaID() != "" {
 			replyTo = "whatsapp:" + ci.GetStanzaID()
 		}
-		url := b.downloadAndUploadMedia(ctx, vid, "video.mp4", vid.GetMimetype())
+		url := ""
+		if !skipMediaDownload {
+			url = b.downloadAndUploadMedia(ctx, vid, "video.mp4", vid.GetMimetype())
+		}
 		segs = append(segs, HubSegment{Type: "video", Url: url, MimeType: vid.GetMimetype()})
 		if vid.GetCaption() != "" {
-			segs = append(segs, HubSegment{Type: "text", Text: vid.GetCaption()})
+			segs = append(segs, HubSegment{Type: "text", Text: b.resolveMentions(ctx, vid.GetCaption(), ci)})
 		}
 
 	case m.GetAudioMessage() != nil:
 		aud := m.GetAudioMessage()
-		url := b.downloadAndUploadMedia(ctx, aud, "voice.ogg", aud.GetMimetype())
+		url := ""
+		if !skipMediaDownload {
+			url = b.downloadAndUploadMedia(ctx, aud, "voice.ogg", aud.GetMimetype())
+		}
 		segs = append(segs, HubSegment{Type: "audio", Url: url, MimeType: aud.GetMimetype()})
 
 	case m.GetDocumentMessage() != nil:
@@ -569,7 +671,10 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		if fn == "" {
 			fn = "document.bin"
 		}
-		url := b.downloadAndUploadMedia(ctx, doc, fn, doc.GetMimetype())
+		url := ""
+		if !skipMediaDownload {
+			url = b.downloadAndUploadMedia(ctx, doc, fn, doc.GetMimetype())
+		}
 		var sz *int64
 		if doc.FileLength != nil {
 			v := int64(doc.GetFileLength())
@@ -579,7 +684,10 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 
 	case m.GetStickerMessage() != nil:
 		stk := m.GetStickerMessage()
-		url := b.downloadAndUploadMedia(ctx, stk, "sticker.webp", stk.GetMimetype())
+		url := ""
+		if !skipMediaDownload {
+			url = b.downloadAndUploadMedia(ctx, stk, "sticker.webp", stk.GetMimetype())
+		}
 		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: stk.GetMimetype(), Text: "[Sticker]"})
 
 	case m.GetLocationMessage() != nil:
@@ -717,6 +825,9 @@ func (b *Bridge) resolveChatTitle(chatJID types.JID, explicitTitle, fallbackSend
 			return c.PushName
 		}
 	}
+	if pn := b.lookupPushName(chatJID); pn != "" {
+		return pn
+	}
 	if fallbackSender != "" {
 		return fallbackSender
 	}
@@ -728,11 +839,11 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 		return
 	}
 
+	seenUsers := make(map[string]HubContact)
 	contactsMap, err := b.client.Store.Contacts.GetAllContacts(ctx)
-	if err == nil && len(contactsMap) > 0 {
-		contacts := make([]HubContact, 0, len(contactsMap))
+	if err == nil {
 		for jid, info := range contactsMap {
-			if jid.Server != types.DefaultUserServer {
+			if jid.Server == types.GroupServer || jid.Server == types.BroadcastServer {
 				continue
 			}
 			name := info.FullName
@@ -743,19 +854,47 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 				name = info.BusinessName
 			}
 			if name == "" {
+				name = b.lookupPushName(jid)
+			}
+			if name == "" {
 				name = jid.User
 			}
-			contacts = append(contacts, HubContact{
+			b.rememberPushName(jid, name)
+			uid := "whatsapp:" + jid.ToNonAD().String()
+			seenUsers[uid] = HubContact{
 				Platform:      platformID,
-				UserID:        "whatsapp:" + jid.ToNonAD().String(),
+				UserID:        uid,
 				DisplayName:   name,
 				CategoryName:  "WhatsApp",
 				CategoryOrder: 500,
-			})
+			}
 		}
-		if len(contacts) > 0 {
-			b.emitEvent("contacts.synced", time.Now().UnixMilli(), contacts)
+	}
+
+	b.statusMu.RLock()
+	for k, name := range b.pushNames {
+		if !strings.Contains(k, "@") || strings.Contains(k, "@g.us") || strings.Contains(k, "broadcast") {
+			continue
 		}
+		uid := "whatsapp:" + k
+		if _, exists := seenUsers[uid]; !exists && name != "" {
+			seenUsers[uid] = HubContact{
+				Platform:      platformID,
+				UserID:        uid,
+				DisplayName:   name,
+				CategoryName:  "WhatsApp",
+				CategoryOrder: 500,
+			}
+		}
+	}
+	b.statusMu.RUnlock()
+
+	if len(seenUsers) > 0 {
+		contacts := make([]HubContact, 0, len(seenUsers))
+		for _, c := range seenUsers {
+			contacts = append(contacts, c)
+		}
+		b.emitEvent("contacts.synced", time.Now().UnixMilli(), contacts)
 	}
 
 	groups, err := b.client.GetJoinedGroups(ctx)

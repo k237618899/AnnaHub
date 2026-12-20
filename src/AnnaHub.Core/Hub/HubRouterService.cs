@@ -548,8 +548,9 @@ namespace AnnaHub.Core.Hub
 
             long ts = e.Timestamp > 0 ? e.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            if (e.Event == "message.created" && e.Data != null)
+            if ((e.Event == "message.created" || e.Event == "message.synced") && e.Data != null)
             {
+                bool isHistory = e.Event == "message.synced" || e.Data["is_history"]?.Value<bool>() == true;
                 var msg = e.Data.ToObject<HubMessageDto>();
                 if (msg != null)
                 {
@@ -557,7 +558,7 @@ namespace AnnaHub.Core.Hub
                     if (msg.Timestamp <= 0) msg.Timestamp = ts;
 
                     string? clientMsgId = e.Data["client_msg_id"]?.Value<string>();
-                    if (msg.IsOutgoing && TryConsumePendingOutgoing(msg, clientMsgId, out var pending))
+                    if (!isHistory && msg.IsOutgoing && TryConsumePendingOutgoing(msg, clientMsgId, out var pending))
                     {
                         await _repository.ReplaceMessageIdAsync(
                             msg.Platform,
@@ -577,7 +578,11 @@ namespace AnnaHub.Core.Hub
                         return;
                     }
 
-                    await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                    var outcome = await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
+                    if (isHistory || !outcome.Inserted)
+                    {
+                        return;
+                    }
                 }
             }
             else if (e.Event == "chat.updated" && e.Data != null)

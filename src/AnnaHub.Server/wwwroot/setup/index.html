@@ -88,6 +88,8 @@
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--muted);
+      flex-shrink: 0;
+      white-space: nowrap;
     }
     .badge.ok { background: var(--ok-soft); border-color: rgba(34, 197, 94, 0.35); color: #86efac; }
     .badge.warn { background: var(--warn-soft); border-color: rgba(245, 158, 11, 0.35); color: #fcd34d; }
@@ -217,11 +219,15 @@
       display: flex;
       flex-direction: column;
       gap: 12px;
+      min-width: 0;
+      overflow: hidden;
       transition: border-color 0.15s;
     }
     .adapter-card:hover { border-color: var(--border-strong); }
 
-    .plat-head { display: flex; align-items: center; gap: 10px; }
+    .plat-head { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1; }
+    .plat-meta { min-width: 0; flex: 1; overflow: hidden; }
+    .plat-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .plat-icon {
       width: 34px;
       height: 34px;
@@ -930,14 +936,15 @@
         const meta = PLATFORM_META[a.platform] || { label: a.platform.toUpperCase(), short: a.platform.slice(0, 2).toUpperCase(), cls: 'plat-default' };
         const card = document.createElement('div');
         card.className = 'adapter-card';
-        const subtitle = a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled (waiting for connection)' : 'Disabled');
+        const rawSub = a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled (waiting for connection)' : 'Disabled');
+        const subtitle = String(rawSub).replace(/^(whatsapp|qq|teams|line):/i, '').replace(/@s\.whatsapp\.net$/i, '');
         card.innerHTML = `
-          <div class="row between" style="flex-wrap:nowrap;">
+          <div class="row between" style="flex-wrap:nowrap;gap:8px;">
             <div class="plat-head">
               <div class="plat-icon ${meta.cls}">${meta.short}</div>
-              <div>
+              <div class="plat-meta">
                 <div style="font-weight:700;font-size:0.95rem;">${esc(meta.label)}</div>
-                <div class="muted" style="font-size:0.78rem;">${esc(subtitle)}</div>
+                <div class="muted plat-sub" style="font-size:0.78rem;" title="${esc(rawSub)}">${esc(subtitle)}</div>
               </div>
             </div>
             <span class="badge ${statusBadgeClass(a.status)}">
