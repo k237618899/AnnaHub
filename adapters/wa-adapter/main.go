@@ -904,6 +904,11 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 				name = jid.User
 			}
 			b.rememberPushName(jid, name)
+			// Skip @lid aliases in the Friend List so contacts do not appear twice
+			// alongside their canonical @s.whatsapp.net phone JID.
+			if jid.Server != types.DefaultUserServer {
+				continue
+			}
 			uid := "whatsapp:" + jid.ToNonAD().String()
 			seenUsers[uid] = HubContact{
 				Platform:      platformID,
@@ -917,7 +922,7 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 
 	b.statusMu.RLock()
 	for k, name := range b.pushNames {
-		if !strings.Contains(k, "@") || strings.Contains(k, "@g.us") || strings.Contains(k, "broadcast") {
+		if !strings.HasSuffix(k, "@s.whatsapp.net") {
 			continue
 		}
 		uid := "whatsapp:" + k
