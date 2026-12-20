@@ -25,6 +25,20 @@ namespace AnnaHub.Server.Endpoints
                 }
 
                 int? width = int.TryParse(context.Request.Query["w"].ToString(), out int w) ? w : null;
+                if (Uri.TryCreate(rawUrl, UriKind.Absolute, out var rawUri) &&
+                    rawUri.AbsolutePath.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) &&
+                    !rawUri.AbsolutePath.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(rawUri.Host, context.Request.Host.Host, StringComparison.OrdinalIgnoreCase))
+                {
+                    string localMediaId = rawUri.AbsolutePath.Substring("/media/".Length).Trim('/');
+                    var localRes = await mediaService.GetMediaAsync(localMediaId, thumb: string.Equals(kind, "image", StringComparison.OrdinalIgnoreCase) && width.HasValue, width: width, transcode: string.Equals(kind, "video", StringComparison.OrdinalIgnoreCase) ? "mp4" : null, ct: context.RequestAborted).ConfigureAwait(false);
+                    if (localRes == null)
+                    {
+                        return Results.NotFound(new { error = "Local cached media not found" });
+                    }
+                    return Results.File(localRes.FilePath, localRes.MimeType, enableRangeProcessing: true);
+                }
+
                 var result = await mediaService.ProxyExternalMediaAsync(kind, rawUrl, width, context.RequestAborted).ConfigureAwait(false);
                 if (result.File == null && result.NeedsRefresh)
                 {

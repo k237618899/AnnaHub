@@ -26,6 +26,7 @@ services:
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=annahub;Username=annahub;Password=annahub_dev_password"
     volumes:
       - /root/.config/rclone:/root/.config/rclone
+      - media_cache:/app/media-cache
     depends_on:
       postgres:
         condition: service_healthy
@@ -49,3 +50,4 @@ services:
 volumes:
   pgdata:
   wa_data:
+  media_cache:
