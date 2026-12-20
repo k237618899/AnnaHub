@@ -272,14 +272,40 @@ namespace AnnaHub.Core.Hub
             {
                 try
                 {
-                    var remote = await adapter.FetchHistoryAsync(chatId, cursor, limit, ct).ConfigureAwait(false);
+                    HubPageResult<HubMessageDto> remote;
+                    if (adapter is IAnchoredHistoryAdapter anchored)
+                    {
+                        HubMessageDto? anchor = null;
+                        if (page.Items != null && page.Items.Count > 0)
+                        {
+                            anchor = page.Items.OrderBy(m => m.Timestamp).FirstOrDefault();
+                        }
+                        else if (!string.IsNullOrWhiteSpace(cursor))
+                        {
+                            var allRecent = await _repository.ListMessagesAsync(plat, chatId, null, 200, ct).ConfigureAwait(false);
+                            anchor = allRecent.Items?.OrderBy(m => m.Timestamp).FirstOrDefault();
+                        }
+                        remote = await anchored.FetchHistoryAsync(chatId, cursor, limit, anchor, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        remote = await adapter.FetchHistoryAsync(chatId, cursor, limit, ct).ConfigureAwait(false);
+                    }
+
                     if (remote.Items != null && remote.Items.Count > 0)
                     {
                         foreach (var msg in remote.Items)
                         {
                             await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
                         }
-                        page = remote;
+                        if (!isAdapterCursor)
+                        {
+                            page = await _repository.ListMessagesAsync(plat, chatId, cursor, limit, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            page = remote;
+                        }
                     }
                 }
                 catch

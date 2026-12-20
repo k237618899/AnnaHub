@@ -12,6 +12,16 @@ using Newtonsoft.Json.Linq;
 
 namespace AnnaHub.Core.Hub
 {
+    public interface IAnchoredHistoryAdapter
+    {
+        Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(
+            string chatId,
+            string? cursor,
+            int limit,
+            HubMessageDto? anchor,
+            CancellationToken ct = default);
+    }
+
     public sealed class SidecarAdapterHost
     {
         private readonly HubRouterService _router;
@@ -113,7 +123,7 @@ namespace AnnaHub.Core.Hub
             }
         }
 
-        private sealed class SidecarProxyAdapter : IPlatformAdapter
+        private sealed class SidecarProxyAdapter : IPlatformAdapter, IAnchoredHistoryAdapter
         {
             private readonly WebSocket _socket;
             private readonly ConcurrentDictionary<string, TaskCompletionSource<HubResponse>> _pendingCalls;
@@ -208,14 +218,30 @@ namespace AnnaHub.Core.Hub
                 };
             }
 
-            public async Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(string chatId, string? cursor, int limit, CancellationToken ct = default)
+            public Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(string chatId, string? cursor, int limit, CancellationToken ct = default)
+                => FetchHistoryAsync(chatId, cursor, limit, null, ct);
+
+            public async Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(
+                string chatId,
+                string? cursor,
+                int limit,
+                HubMessageDto? anchor,
+                CancellationToken ct = default)
             {
-                var resp = await CallAsync("messages.history", new JObject
+                var args = new JObject
                 {
                     ["chat_id"] = chatId,
                     ["cursor"] = cursor,
                     ["limit"] = limit
-                }, ct).ConfigureAwait(false);
+                };
+                if (anchor != null && !string.IsNullOrWhiteSpace(anchor.MessageId))
+                {
+                    args["anchor_message_id"] = anchor.MessageId;
+                    args["anchor_timestamp_ms"] = anchor.Timestamp;
+                    args["anchor_is_from_me"] = anchor.IsOutgoing;
+                }
+
+                var resp = await CallAsync("messages.history", args, ct).ConfigureAwait(false);
 
                 return resp.Data?.ToObject<HubPageResult<HubMessageDto>>() ?? new HubPageResult<HubMessageDto>
                 {

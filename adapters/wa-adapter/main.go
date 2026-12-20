@@ -138,6 +138,10 @@ type Bridge struct {
 	qrDataURI  string
 	groupNames map[string]string
 	pushNames  map[string]string
+	oldestMsg  map[string]types.MessageInfo
+
+	histMu      sync.Mutex
+	pendingHist map[string]chan []*HubMessage
 
 	waMu     sync.Mutex
 	waCancel context.CancelFunc
@@ -188,6 +192,8 @@ func main() {
 		status:       "Connecting",
 		groupNames:   make(map[string]string),
 		pushNames:    make(map[string]string),
+		oldestMsg:    make(map[string]types.MessageInfo),
+		pendingHist:  make(map[string]chan []*HubMessage),
 		appCtx:       ctx,
 	}
 
@@ -318,7 +324,7 @@ func (b *Bridge) connectAndServeHub(ctx context.Context) error {
 			SupportsRecall:       true,
 			SupportsMediaUpload:  true,
 			SupportsReadReceipts: true,
-			SupportsHistory:      false,
+			SupportsHistory:      true,
 		},
 	}
 	if err := b.sendJSON(HubEnvelope{Type: "register", Payload: reg}); err != nil {
@@ -435,6 +441,7 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 		if evt.Info.PushName != "" && !evt.Info.IsFromMe {
 			b.rememberPushName(evt.Info.Sender, evt.Info.PushName)
 		}
+		b.recordOldestMessage(evt.Info)
 		msg := b.convertMessage(ctx, evt.Info, evt.Message, false)
 		if msg == nil {
 			return
@@ -445,6 +452,7 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 		if evt.Data == nil {
 			return
 		}
+		syncType := evt.Data.GetSyncType().String()
 		for _, pn := range evt.Data.GetPushnames() {
 			id := strings.TrimSpace(pn.GetID())
 			name := strings.TrimSpace(pn.GetPushname())
@@ -467,9 +475,11 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 			if err != nil {
 				continue
 			}
+			hubChatID := "whatsapp:" + chatJID.ToNonAD().String()
 			isGroup := chatJID.Server == types.GroupServer
 			chatTitle := strings.TrimSpace(conv.GetName())
 			var latest *HubMessage
+			batch := make([]*HubMessage, 0, len(conv.GetMessages()))
 			for _, hmsg := range conv.GetMessages() {
 				webMsg := hmsg.GetMessage()
 				if webMsg == nil || webMsg.GetMessage() == nil {
@@ -497,17 +507,23 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 					Timestamp: ts,
 					PushName:  webMsg.GetPushName(),
 				}
+				b.recordOldestMessage(info)
 				skipMedia := time.Since(ts) > 24*time.Hour
 				converted := b.convertMessage(ctx, info, webMsg.GetMessage(), skipMedia)
 				if converted == nil {
 					continue
 				}
 				b.emitEvent("message.synced", converted.Timestamp, converted)
+				batch = append(batch, converted)
 				if latest == nil || converted.Timestamp >= latest.Timestamp {
 					latest = converted
 				}
 			}
-			if latest != nil {
+			if len(batch) > 0 {
+				b.notifyPendingHistory(hubChatID, batch)
+				log.Printf("[WA] HistorySync (%s) chat=%s msgs=%d", syncType, hubChatID, len(batch))
+			}
+			if latest != nil && syncType != "ON_DEMAND" {
 				fallbackName := ""
 				if !latest.IsOutgoing {
 					fallbackName = latest.SenderName
@@ -524,7 +540,35 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 				})
 			}
 		}
-		go b.syncDirectory(ctx)
+		if syncType != "ON_DEMAND" {
+			go b.syncDirectory(ctx)
+		}
+	}
+}
+
+func (b *Bridge) recordOldestMessage(info types.MessageInfo) {
+	if info.ID == "" || info.Chat.IsEmpty() || info.Timestamp.IsZero() {
+		return
+	}
+	hubChatID := "whatsapp:" + info.Chat.ToNonAD().String()
+	b.histMu.Lock()
+	defer b.histMu.Unlock()
+	cur, exists := b.oldestMsg[hubChatID]
+	if !exists || info.Timestamp.Before(cur.Timestamp) {
+		b.oldestMsg[hubChatID] = info
+	}
+}
+
+func (b *Bridge) notifyPendingHistory(hubChatID string, batch []*HubMessage) {
+	b.histMu.Lock()
+	ch := b.pendingHist[hubChatID]
+	b.histMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- batch:
+	default:
 	}
 }
 
@@ -931,7 +975,7 @@ func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
 		b.restartWhatsApp()
 		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
 	case "messages.history":
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+		b.handleHistory(ctx, call)
 	case "logout":
 		err := b.client.Logout(ctx)
 		if err != nil {
@@ -942,6 +986,109 @@ func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
 		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
 	default:
 		b.respond(call.ID, false, nil, "unsupported sidecar action: "+call.Action)
+	}
+}
+
+func (b *Bridge) handleHistory(ctx context.Context, call CallRequest) {
+	var params struct {
+		ChatID            string `json:"chat_id"`
+		Limit             int    `json:"limit"`
+		AnchorMessageID   string `json:"anchor_message_id"`
+		AnchorTimestampMs int64  `json:"anchor_timestamp_ms"`
+		AnchorIsFromMe    bool   `json:"anchor_is_from_me"`
+	}
+	if err := json.Unmarshal(call.Params, &params); err != nil {
+		b.respond(call.ID, false, nil, err.Error())
+		return
+	}
+
+	if !b.client.IsLoggedIn() || !b.client.IsConnected() || b.client.Store.ID == nil {
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+		return
+	}
+
+	chatJID, err := types.ParseJID(stripPrefix(params.ChatID))
+	if err != nil {
+		b.respond(call.ID, false, nil, "invalid chat_id JID: "+err.Error())
+		return
+	}
+	hubChatID := "whatsapp:" + chatJID.ToNonAD().String()
+
+	count := params.Limit
+	if count <= 0 || count > 50 {
+		count = 50
+	}
+
+	var anchor types.MessageInfo
+	if params.AnchorMessageID != "" {
+		ts := time.Now()
+		if params.AnchorTimestampMs > 0 {
+			ts = time.UnixMilli(params.AnchorTimestampMs)
+		}
+		anchor = types.MessageInfo{
+			MessageSource: types.MessageSource{
+				Chat:     chatJID.ToNonAD(),
+				IsFromMe: params.AnchorIsFromMe,
+				IsGroup:  chatJID.Server == types.GroupServer,
+			},
+			ID:        types.MessageID(stripPrefix(params.AnchorMessageID)),
+			Timestamp: ts,
+		}
+	} else {
+		b.histMu.Lock()
+		saved, ok := b.oldestMsg[hubChatID]
+		b.histMu.Unlock()
+		if !ok {
+			b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+			return
+		}
+		anchor = saved
+	}
+
+	b.histMu.Lock()
+	if _, busy := b.pendingHist[hubChatID]; busy {
+		b.histMu.Unlock()
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+		return
+	}
+	ch := make(chan []*HubMessage, 4)
+	b.pendingHist[hubChatID] = ch
+	b.histMu.Unlock()
+
+	defer func() {
+		b.histMu.Lock()
+		delete(b.pendingHist, hubChatID)
+		b.histMu.Unlock()
+	}()
+
+	reqMsg := b.client.BuildHistorySyncRequest(&anchor, count)
+	if reqMsg == nil {
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+		return
+	}
+
+	log.Printf("[WA] Requesting ON_DEMAND history chat=%s anchor=%s count=%d", hubChatID, anchor.ID, count)
+	if _, err := b.client.SendMessage(ctx, b.client.Store.ID.ToNonAD(), reqMsg, whatsmeow.SendRequestExtra{Peer: true}); err != nil {
+		log.Printf("[WA] BuildHistorySyncRequest send failed: %v", err)
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+		return
+	}
+
+	waitTimer := time.NewTimer(12 * time.Second)
+	defer waitTimer.Stop()
+
+	select {
+	case batch := <-ch:
+		b.respond(call.ID, true, map[string]interface{}{
+			"items":       batch,
+			"has_more":    len(batch) > 0,
+			"next_cursor": nil,
+		}, "")
+	case <-waitTimer.C:
+		log.Printf("[WA] ON_DEMAND history timed out after 12s for chat=%s", hubChatID)
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
+	case <-ctx.Done():
+		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
 	}
 }
 
