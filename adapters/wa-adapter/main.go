@@ -137,6 +137,10 @@ type Bridge struct {
 	status     string
 	qrDataURI  string
 	groupNames map[string]string
+
+	waMu     sync.Mutex
+	waCancel context.CancelFunc
+	appCtx   context.Context
 }
 
 func envOrDefault(key, def string) string {
@@ -182,16 +186,36 @@ func main() {
 		httpClient:   &http.Client{Timeout: 60 * time.Second},
 		status:       "Connecting",
 		groupNames:   make(map[string]string),
+		appCtx:       ctx,
 	}
 
 	client.AddEventHandler(bridge.handleWAEvent)
 
 	go bridge.runHubLoop(ctx)
-	go bridge.startWhatsApp(ctx)
+	bridge.restartWhatsApp()
 
 	<-ctx.Done()
 	log.Println("[WA] shutting down...")
 	client.Disconnect()
+}
+
+func (b *Bridge) restartWhatsApp() {
+	b.waMu.Lock()
+	if b.waCancel != nil {
+		b.waCancel()
+		b.waCancel = nil
+	}
+	baseCtx := b.appCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(baseCtx)
+	b.waCancel = cancel
+	b.waMu.Unlock()
+
+	b.client.Disconnect()
+	b.setStatus("Connecting", "")
+	go b.startWhatsApp(runCtx)
 }
 
 func (b *Bridge) startWhatsApp(ctx context.Context) {
@@ -209,6 +233,9 @@ func (b *Bridge) startWhatsApp(ctx context.Context) {
 			return
 		}
 		for evt := range qrChan {
+			if ctx.Err() != nil {
+				return
+			}
 			switch evt.Event {
 			case "code":
 				dataURI := encodeQRDataURI(evt.Code)
@@ -218,7 +245,7 @@ func (b *Bridge) startWhatsApp(ctx context.Context) {
 				b.setStatus("Connected", "")
 				log.Println("[WA] QR pairing succeeded!")
 			case "timeout":
-				log.Println("[WA] QR code timed out; restart wa-adapter or reconnect to generate a new QR.")
+				log.Println("[WA] QR code timed out; click Reconnect in AnnaHub /setup to generate a new QR.")
 				b.setStatus("Disconnected", "")
 			default:
 				log.Printf("[WA] QR event: %s", evt.Event)
@@ -339,12 +366,8 @@ func (b *Bridge) setStatus(status, qr string) {
 
 func (b *Bridge) emitStatus(status, qr string) {
 	data := map[string]interface{}{
-		"status": status,
-	}
-	if qr != "" {
-		data["qr_code"] = qr
-	} else if status == "Connected" {
-		data["qr_code"] = ""
+		"status":  status,
+		"qr_code": qr,
 	}
 	if sid := b.selfID(); sid != "" {
 		data["self_id"] = sid
@@ -763,6 +786,10 @@ func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
 		b.handleMarkRead(ctx, call)
 	case "directory.sync":
 		b.syncDirectory(ctx)
+		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
+	case "reconnect":
+		log.Println("[WA] Reconnect requested by AnnaHub — restarting WhatsApp session / QR flow.")
+		b.restartWhatsApp()
 		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
 	case "messages.history":
 		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")

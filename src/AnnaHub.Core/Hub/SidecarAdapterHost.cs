@@ -150,7 +150,7 @@ namespace AnnaHub.Core.Hub
                 if (!string.IsNullOrWhiteSpace(statusText) && Enum.TryParse<AdapterStatus>(statusText.Replace("_", string.Empty), ignoreCase: true, out var parsed))
                 {
                     _status = parsed;
-                    if (parsed == AdapterStatus.Connected)
+                    if (parsed == AdapterStatus.Connected || parsed == AdapterStatus.Disconnected || parsed == AdapterStatus.Error)
                     {
                         _qrCodeData = null;
                     }
@@ -165,7 +165,21 @@ namespace AnnaHub.Core.Hub
 
             public event EventHandler<HubAdapterEvent>? EventReceived;
 
-            public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
+            public async Task StartAsync(CancellationToken ct = default)
+            {
+                if (_socket.State != WebSocketState.Open) return;
+                try
+                {
+                    using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    callCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await CallAsync("reconnect", new JObject(), callCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Ignore if sidecar disconnected or does not implement reconnect
+                }
+            }
+
             public Task StopAsync(CancellationToken ct = default) => Task.CompletedTask;
 
             public async Task<HubMessageDto> SendMessageAsync(

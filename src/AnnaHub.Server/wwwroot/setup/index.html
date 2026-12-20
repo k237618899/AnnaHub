@@ -839,8 +839,11 @@
     async function reconnectAdapter(platform) {
       try {
         await api('/adapters/' + encodeURIComponent(platform) + '/reconnect', { method: 'POST' });
-        showToast('Reconnected ' + platform.toUpperCase(), 'ok');
+        showToast('Reconnecting ' + platform.toUpperCase() + '...', 'ok');
         await loadAdapters();
+        if (platform === 'whatsapp') {
+          setTimeout(() => showQr(platform), 2000);
+        }
       } catch (e) {
         showToast('Reconnect failed: ' + e.message, 'err');
       }
@@ -895,7 +898,9 @@
           el.textContent = 'QR: ' + data.qrCodeData;
         } else {
           if (qrPollTimers[platform]) { clearInterval(qrPollTimers[platform]); delete qrPollTimers[platform]; }
-          el.textContent = 'Status: ' + data.status + ' (no QR required)';
+          el.textContent = data.status === 'Disconnected'
+            ? 'QR expired or disconnected — click Reconnect to generate a fresh QR.'
+            : ('Status: ' + data.status + ' (no QR required)');
         }
       } catch (e) {
         showToast('QR fetch failed: ' + e.message, 'err');
