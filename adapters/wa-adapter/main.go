@@ -1336,8 +1336,12 @@ func (b *Bridge) fetchOutgoingMediaBytes(ctx context.Context, seg HubSegment) ([
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "base64://"))
 		return raw, seg.MimeType, err
 	}
+	isHubLocal := false
 	if strings.HasPrefix(url, "/") {
 		url = b.httpBase + url
+		isHubLocal = true
+	} else if b.httpBase != "" && strings.HasPrefix(url, b.httpBase+"/") {
+		isHubLocal = true
 	}
 	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 		raw, err := base64.StdEncoding.DecodeString(url)
@@ -1349,6 +1353,9 @@ func (b *Bridge) fetchOutgoingMediaBytes(ctx context.Context, seg HubSegment) ([
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", err
+	}
+	if isHubLocal && strings.TrimSpace(b.adapterToken) != "" {
+		req.Header.Set("X-Adapter-Token", strings.TrimSpace(b.adapterToken))
 	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {

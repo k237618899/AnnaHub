@@ -271,7 +271,9 @@ namespace AnnaHub.Core.Media
             if (string.IsNullOrWhiteSpace(reference)) return false;
             string trimmed = reference.Trim();
             string path;
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+                (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
             {
                 if (allowedHubOrigin == null) return false;
                 if (!string.Equals(uri.Scheme, allowedHubOrigin.Scheme, StringComparison.OrdinalIgnoreCase) ||
@@ -310,7 +312,9 @@ namespace AnnaHub.Core.Media
 
             string path;
             string query = string.Empty;
-            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) &&
+                (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
             {
                 if (allowedHubOrigin == null) return false;
                 if (!string.Equals(uri.Scheme, allowedHubOrigin.Scheme, StringComparison.OrdinalIgnoreCase) ||

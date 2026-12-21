@@ -22,6 +22,12 @@ namespace AnnaHub.Core.Storage
 
         public static string BuildChatKey(string platform, string chatId) => $"{platform}:{chatId}";
 
+        internal static string StripNul(string? value)
+            => string.IsNullOrEmpty(value) ? string.Empty : value.Replace("\0", string.Empty);
+
+        internal static string StripJsonNul(string json)
+            => string.IsNullOrEmpty(json) ? "[]" : json.Replace("\\u0000", string.Empty).Replace("\0", string.Empty);
+
         public static string BuildMessageKey(string platform, string chatId, string messageId) =>
             $"{platform}:{chatId}:{messageId}";
 
@@ -157,14 +163,14 @@ namespace AnnaHub.Core.Storage
                 """;
 
             await using var cmd = _dataSource.CreateCommand(sql);
-            cmd.Parameters.AddWithValue("chat_key", chatKey);
-            cmd.Parameters.AddWithValue("platform", chat.Platform ?? string.Empty);
-            cmd.Parameters.AddWithValue("chat_id", chat.ChatId ?? string.Empty);
-            cmd.Parameters.AddWithValue("chat_type", chat.ChatType ?? string.Empty);
-            cmd.Parameters.AddWithValue("title", chat.Title ?? string.Empty);
-            cmd.Parameters.AddWithValue("avatar_url", chat.AvatarUrl ?? string.Empty);
-            cmd.Parameters.AddWithValue("last_message_id", chat.LastMessageId ?? string.Empty);
-            cmd.Parameters.AddWithValue("last_message_preview", chat.LastMessagePreview ?? string.Empty);
+            cmd.Parameters.AddWithValue("chat_key", StripNul(chatKey));
+            cmd.Parameters.AddWithValue("platform", StripNul(chat.Platform));
+            cmd.Parameters.AddWithValue("chat_id", StripNul(chat.ChatId));
+            cmd.Parameters.AddWithValue("chat_type", StripNul(chat.ChatType));
+            cmd.Parameters.AddWithValue("title", StripNul(chat.Title));
+            cmd.Parameters.AddWithValue("avatar_url", StripNul(chat.AvatarUrl));
+            cmd.Parameters.AddWithValue("last_message_id", StripNul(chat.LastMessageId));
+            cmd.Parameters.AddWithValue("last_message_preview", StripNul(chat.LastMessagePreview));
             cmd.Parameters.AddWithValue("last_message_ms", chat.LastMessageTime);
             cmd.Parameters.AddWithValue("unread_count", chat.UnreadCount);
             cmd.Parameters.AddWithValue("is_pinned", chat.IsPinned);
@@ -359,8 +365,8 @@ namespace AnnaHub.Core.Storage
 
             string chatKey = BuildChatKey(message.Platform, message.ChatId);
             string messageKey = BuildMessageKey(message.Platform, message.ChatId, message.MessageId);
-            string segmentsJson = JsonConvert.SerializeObject(message.Segments ?? new List<HubSegmentDto>());
-            string previewText = BuildPreviewText(message.Segments);
+            string segmentsJson = StripJsonNul(JsonConvert.SerializeObject(message.Segments ?? new List<HubSegmentDto>()));
+            string previewText = StripNul(BuildPreviewText(message.Segments));
 
             const string sql = """
                 INSERT INTO hub_messages (
@@ -388,11 +394,11 @@ namespace AnnaHub.Core.Storage
             cmd.Parameters.AddWithValue("platform", message.Platform ?? string.Empty);
             cmd.Parameters.AddWithValue("chat_id", message.ChatId ?? string.Empty);
             cmd.Parameters.AddWithValue("message_id", message.MessageId ?? string.Empty);
-            cmd.Parameters.AddWithValue("sender_id", message.SenderId ?? string.Empty);
-            cmd.Parameters.AddWithValue("sender_name", message.SenderName ?? string.Empty);
-            cmd.Parameters.AddWithValue("sender_avatar_url", message.SenderAvatarUrl ?? string.Empty);
+            cmd.Parameters.AddWithValue("sender_id", StripNul(message.SenderId));
+            cmd.Parameters.AddWithValue("sender_name", StripNul(message.SenderName));
+            cmd.Parameters.AddWithValue("sender_avatar_url", StripNul(message.SenderAvatarUrl));
             cmd.Parameters.AddWithValue("timestamp_ms", message.Timestamp);
-            cmd.Parameters.AddWithValue("reply_to_message_id", (object?)message.ReplyToMessageId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("reply_to_message_id", message.ReplyToMessageId == null ? DBNull.Value : (object)StripNul(message.ReplyToMessageId));
             cmd.Parameters.AddWithValue("is_outgoing", message.IsOutgoing);
             cmd.Parameters.AddWithValue("is_recalled", message.IsRecalled);
             cmd.Parameters.Add("segments", NpgsqlDbType.Jsonb).Value = segmentsJson;
