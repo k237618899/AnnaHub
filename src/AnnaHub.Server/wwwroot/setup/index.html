@@ -941,57 +941,130 @@
       }
     }
 
+    const SAFE_QR_DATA_URI_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;
+    const KNOWN_STATUSES = new Set(['Connected', 'Connecting', 'QrRequired', 'Disconnected', 'Error']);
+
+    function buildInteractiveAuthUi(platform, el, promptText, kind, placeholder, isPassword) {
+      el.textContent = '';
+      const wrap = document.createElement('div');
+      wrap.style.display = 'flex';
+      wrap.style.flexDirection = 'column';
+      wrap.style.gap = '8px';
+
+      const label = document.createElement('div');
+      label.className = 'auth-prompt-label';
+      label.style.fontWeight = '600';
+      label.style.fontSize = '0.85rem';
+      label.style.color = '#111';
+      label.textContent = promptText;
+
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.gap = '8px';
+
+      const input = document.createElement('input');
+      input.id = 'auth-input-' + platform;
+      input.dataset.kind = kind;
+      input.type = isPassword ? 'password' : 'text';
+      input.placeholder = placeholder;
+      input.style.flex = '1';
+      input.style.background = '#f3f4f6';
+      input.style.color = '#111';
+      input.style.border = '1px solid #d1d5db';
+      input.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          submitAuthInput(platform, isPassword);
+        }
+      });
+
+      const btn = document.createElement('button');
+      btn.id = 'auth-submit-' + platform;
+      btn.type = 'button';
+      btn.textContent = 'Submit';
+      btn.addEventListener('click', () => submitAuthInput(platform, isPassword));
+
+      row.appendChild(input);
+      row.appendChild(btn);
+      wrap.appendChild(label);
+      wrap.appendChild(row);
+      el.appendChild(wrap);
+    }
+
     function renderQrState(platform, el, data) {
       if (data.status === 'Connected') {
         stopQrPolling(platform);
-        el.innerHTML = '<div style="color:#16a34a;font-weight:600;">Connected!</div>';
+        el.textContent = '';
+        const ok = document.createElement('div');
+        ok.style.color = '#16a34a';
+        ok.style.fontWeight = '600';
+        ok.textContent = 'Connected!';
+        el.appendChild(ok);
         return true;
       }
 
       if (data.requires2FA) {
         const promptText = data.authPrompt || 'Enter your Two-Step Verification (2FA) password.';
-        const existingInput = document.getElementById(`auth-input-${platform}`);
+        const existingInput = document.getElementById('auth-input-' + platform);
         if (!existingInput || existingInput.dataset.kind !== 'password') {
-          el.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px;">
-            <div style="font-weight:600;font-size:0.85rem;color:#111;">${esc(promptText)}</div>
-            <div style="display:flex;gap:8px;">
-              <input id="auth-input-${esc(platform)}" data-kind="password" type="password" placeholder="2FA Cloud Password" style="flex:1;background:#f3f4f6;color:#111;border:1px solid #d1d5db;" onkeydown="if(event.key==='Enter')submitAuthInput('${esc(platform)}',true)" />
-              <button id="auth-submit-${esc(platform)}" type="button" onclick="submitAuthInput('${esc(platform)}',true)">Submit</button>
-            </div>
-          </div>`;
+          buildInteractiveAuthUi(platform, el, promptText, 'password', '2FA Cloud Password', true);
         } else {
-          const label = el.querySelector('div > div');
+          const label = el.querySelector('.auth-prompt-label');
           if (label) label.textContent = promptText;
         }
         return false;
       }
 
-      if (data.qrCodeData && data.qrCodeData.startsWith('data:image/')) {
-        const promptText = data.authPrompt || `Scan with your ${platform.toUpperCase()} app (status: ${data.status})`;
+      if (typeof data.qrCodeData === 'string' && SAFE_QR_DATA_URI_RE.test(data.qrCodeData)) {
+        const promptText = data.authPrompt || ('Scan with your ' + String(platform).toUpperCase() + ' app (status: ' + data.status + ')');
         const existingImg = el.querySelector('img');
         if (existingImg) {
-          if (existingImg.src !== data.qrCodeData) existingImg.src = data.qrCodeData;
+          if (existingImg.getAttribute('src') !== data.qrCodeData) {
+            existingImg.src = data.qrCodeData;
+          }
           const caption = el.querySelector('.qr-caption');
           if (caption) caption.textContent = promptText;
         } else {
-          el.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
-            <img src="${data.qrCodeData}" alt="${esc(platform)} QR" style="width:240px;height:240px;background:#fff;padding:10px;border-radius:10px;" />
-            <div class="qr-caption" style="font-size:0.8rem;color:#4b5563;">${esc(promptText)}</div>
-          </div>`;
+          el.textContent = '';
+          const wrap = document.createElement('div');
+          wrap.style.display = 'flex';
+          wrap.style.flexDirection = 'column';
+          wrap.style.alignItems = 'center';
+          wrap.style.gap = '8px';
+
+          const img = document.createElement('img');
+          img.src = data.qrCodeData;
+          img.alt = String(platform) + ' QR';
+          img.style.width = '240px';
+          img.style.height = '240px';
+          img.style.background = '#fff';
+          img.style.padding = '10px';
+          img.style.borderRadius = '10px';
+
+          const caption = document.createElement('div');
+          caption.className = 'qr-caption';
+          caption.style.fontSize = '0.8rem';
+          caption.style.color = '#4b5563';
+          caption.textContent = promptText;
+
+          wrap.appendChild(img);
+          wrap.appendChild(caption);
+          el.appendChild(wrap);
         }
         return false;
       }
 
+      if (typeof data.qrCodeData === 'string' && data.qrCodeData.startsWith('data:image/')) {
+        el.textContent = 'Rejected invalid QR image data.';
+        return false;
+      }
+
       if (data.authPrompt && /verification code/i.test(data.authPrompt)) {
-        const existingInput = document.getElementById(`auth-input-${platform}`);
+        const existingInput = document.getElementById('auth-input-' + platform);
         if (!existingInput || existingInput.dataset.kind !== 'code') {
-          el.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px;">
-            <div style="font-weight:600;font-size:0.85rem;color:#111;">${esc(data.authPrompt)}</div>
-            <div style="display:flex;gap:8px;">
-              <input id="auth-input-${esc(platform)}" data-kind="code" type="text" placeholder="Verification code" style="flex:1;background:#f3f4f6;color:#111;border:1px solid #d1d5db;" onkeydown="if(event.key==='Enter')submitAuthInput('${esc(platform)}',false)" />
-              <button id="auth-submit-${esc(platform)}" type="button" onclick="submitAuthInput('${esc(platform)}',false)">Submit</button>
-            </div>
-          </div>`;
+          buildInteractiveAuthUi(platform, el, data.authPrompt, 'code', 'Verification code', false);
+        } else {
+          const label = el.querySelector('.auth-prompt-label');
+          if (label) label.textContent = data.authPrompt;
         }
         return false;
       }
@@ -1004,12 +1077,12 @@
       if (data.status === 'Disconnected' || data.status === 'Error') {
         stopQrPolling(platform);
         el.textContent = data.authPrompt
-          ? `${data.status}: ${data.authPrompt}`
+          ? (data.status + ': ' + data.authPrompt)
           : 'QR expired or disconnected — click Reconnect to generate a fresh QR.';
         return false;
       }
 
-      el.textContent = data.authPrompt || (`Status: ${data.status} (no QR required)`);
+      el.textContent = data.authPrompt || ('Status: ' + data.status + ' (no QR required)');
       return false;
     }
 
@@ -1042,7 +1115,12 @@
     }
 
     function esc(s) {
-      return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(s || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function statusBadgeClass(status) {
@@ -1055,38 +1133,89 @@
     async function loadAdapters() {
       const { adapters } = await api('/adapters');
       const container = document.getElementById('adaptersList');
-      container.innerHTML = '';
+      container.textContent = '';
       if (!adapters.length) {
-        container.innerHTML = '<p class="muted" style="margin:0;">No adapters configured yet. Use the form below to connect your first platform.</p>';
+        const empty = document.createElement('p');
+        empty.className = 'muted';
+        empty.style.margin = '0';
+        empty.textContent = 'No adapters configured yet. Use the form below to connect your first platform.';
+        container.appendChild(empty);
         return;
       }
       adapters.forEach(a => {
-        const meta = PLATFORM_META[a.platform] || { label: a.platform.toUpperCase(), short: a.platform.slice(0, 2).toUpperCase(), cls: 'plat-default' };
+        const plat = String(a.platform || '');
+        const safeStatus = KNOWN_STATUSES.has(a.status) ? a.status : 'Disconnected';
+        const meta = PLATFORM_META[plat] || { label: plat.toUpperCase(), short: plat.slice(0, 2).toUpperCase(), cls: 'plat-default' };
         const card = document.createElement('div');
         card.className = 'adapter-card';
         const rawSub = a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled (waiting for connection)' : 'Disabled');
         const subtitle = String(rawSub).replace(/^(whatsapp|qq|teams|line|telegram):(user:|chat:|channel:)?/i, '').replace(/@s\.whatsapp\.net$/i, '');
-        card.innerHTML = `
-          <div class="row between" style="flex-wrap:nowrap;gap:8px;">
-            <div class="plat-head">
-              <div class="plat-icon ${meta.cls}">${meta.short}</div>
-              <div class="plat-meta">
-                <div style="font-weight:700;font-size:0.95rem;">${esc(meta.label)}</div>
-                <div class="muted plat-sub" style="font-size:0.78rem;" title="${esc(rawSub)}">${esc(subtitle)}</div>
-              </div>
-            </div>
-            <span class="badge ${statusBadgeClass(a.status)}">
-              <span class="status-dot dot-${a.status}"></span>${a.status}
-            </span>
-          </div>
-          <div class="row">
-            <button class="secondary sm" onclick="editAdapter('${a.platform}')">Edit</button>
-            <button class="secondary sm" onclick="reconnectAdapter('${a.platform}')">Reconnect</button>
-            <button class="secondary sm" onclick="showQr('${a.platform}')">QR</button>
-            <button class="danger sm" onclick="deleteAdapter('${a.platform}')">Delete</button>
-          </div>
-          <div id="qr-${a.platform}" class="qr-box hidden"></div>
-        `;
+
+        const topRow = document.createElement('div');
+        topRow.className = 'row between';
+        topRow.style.flexWrap = 'nowrap';
+        topRow.style.gap = '8px';
+
+        const platHead = document.createElement('div');
+        platHead.className = 'plat-head';
+
+        const icon = document.createElement('div');
+        icon.className = 'plat-icon ' + meta.cls;
+        icon.textContent = meta.short;
+
+        const platMeta = document.createElement('div');
+        platMeta.className = 'plat-meta';
+
+        const labelEl = document.createElement('div');
+        labelEl.style.fontWeight = '700';
+        labelEl.style.fontSize = '0.95rem';
+        labelEl.textContent = meta.label;
+
+        const subEl = document.createElement('div');
+        subEl.className = 'muted plat-sub';
+        subEl.style.fontSize = '0.78rem';
+        subEl.title = String(rawSub);
+        subEl.textContent = subtitle;
+
+        platMeta.appendChild(labelEl);
+        platMeta.appendChild(subEl);
+        platHead.appendChild(icon);
+        platHead.appendChild(platMeta);
+
+        const badge = document.createElement('span');
+        badge.className = 'badge ' + statusBadgeClass(safeStatus);
+        const dot = document.createElement('span');
+        dot.className = 'status-dot dot-' + safeStatus;
+        badge.appendChild(dot);
+        badge.appendChild(document.createTextNode(safeStatus));
+
+        topRow.appendChild(platHead);
+        topRow.appendChild(badge);
+
+        const actions = document.createElement('div');
+        actions.className = 'row';
+
+        const makeBtn = (text, cls, handler) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = cls;
+          btn.textContent = text;
+          btn.addEventListener('click', handler);
+          return btn;
+        };
+
+        actions.appendChild(makeBtn('Edit', 'secondary sm', () => editAdapter(plat)));
+        actions.appendChild(makeBtn('Reconnect', 'secondary sm', () => reconnectAdapter(plat)));
+        actions.appendChild(makeBtn('QR', 'secondary sm', () => showQr(plat)));
+        actions.appendChild(makeBtn('Delete', 'danger sm', () => deleteAdapter(plat)));
+
+        const qrBox = document.createElement('div');
+        qrBox.id = 'qr-' + plat;
+        qrBox.className = 'qr-box hidden';
+
+        card.appendChild(topRow);
+        card.appendChild(actions);
+        card.appendChild(qrBox);
         container.appendChild(card);
       });
     }

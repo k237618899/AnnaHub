@@ -137,6 +137,23 @@ namespace AnnaHub.Tests
 
             Assert.False(TelegramHubAdapter.TryParseChatId("qq:group:123", out _, out _));
 
+            // Marked Telegram IDs (-100... -> channel, negative non-100 -> chat)
+            Assert.True(TelegramHubAdapter.TryParseChatId("-1001234567890", out string mChanKind, out long mChanId));
+            Assert.Equal("channel", mChanKind);
+            Assert.Equal(1234567890, mChanId);
+
+            Assert.True(TelegramHubAdapter.TryParseChatId("telegram:-10042", out string pChanKind, out long pChanId));
+            Assert.Equal("channel", pChanKind);
+            Assert.Equal(42, pChanId);
+
+            Assert.True(TelegramHubAdapter.TryParseChatId("-456789", out string mChatKind, out long mChatId));
+            Assert.Equal("chat", mChatKind);
+            Assert.Equal(456789, mChatId);
+
+            Assert.True(TelegramHubAdapter.TryParseChatId("telegram:-99", out string pChatKind, out long pChatId));
+            Assert.Equal("chat", pChatKind);
+            Assert.Equal(99, pChatId);
+
             Assert.Equal("telegram:42", TelegramHubAdapter.FormatMessageId(42));
             Assert.True(TelegramHubAdapter.TryParseMessageId("telegram:42", out int m1));
             Assert.Equal(42, m1);
@@ -197,7 +214,20 @@ namespace AnnaHub.Tests
                     };
                     req.Headers.Add("Cookie", $"{AdminAuthService.SessionCookieName}={cookieToken}");
                     var authResp = await client.SendAsync(req);
-                    Assert.Equal(HttpStatusCode.OK, authResp.StatusCode);
+                    Assert.Equal(HttpStatusCode.Conflict, authResp.StatusCode);
+
+                    // Invalid platform names must be rejected with 400 Bad Request
+                    foreach (string badPlatform in new[] { "tg!", "bad platform", new string('a', 33), "TG.1" })
+                    {
+                        var badReq = new HttpRequestMessage(HttpMethod.Get, $"/setup/api/qr/{Uri.EscapeDataString(badPlatform)}");
+                        badReq.Headers.Add("Cookie", $"{AdminAuthService.SessionCookieName}={cookieToken}");
+                        var badResp = await client.SendAsync(badReq);
+                        Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+                    }
+
+                    // Reject inactive auth input submissions without queuing secrets
+                    Assert.False(tg.SubmitTwoFactorPassword("never-queue-me"));
+                    Assert.False(tg.SubmitVerificationCode("123456"));
 
                     var qrReq = new HttpRequestMessage(HttpMethod.Get, "/setup/api/qr/telegram");
                     qrReq.Headers.Add("Cookie", $"{AdminAuthService.SessionCookieName}={cookieToken}");
@@ -250,6 +280,59 @@ namespace AnnaHub.Tests
                     Directory.Delete(tempDir, recursive: true);
                 }
             }
+        }
+
+        [Fact]
+        public void TelegramHubAdapter_RedactsActiveSecretsAndUnregistersOnDispose()
+        {
+            const string testHash = "deadbeef0123456789abcdef01234567";
+            const string testPhone = "+886999888777";
+            var repo = new NoOpRepo();
+            var tg = new TelegramHubAdapter(
+                new TelegramAdapterConfig
+                {
+                    ApiId = 123,
+                    ApiHash = testHash,
+                    PhoneNumber = testPhone,
+                    SessionPath = Path.Combine(Path.GetTempPath(), "annahub-redact-" + Guid.NewGuid().ToString("N") + ".session")
+                },
+                repo);
+
+            string redacted = TelegramHubAdapter.RedactSecrets($"error with {testHash} and {testPhone}");
+            Assert.DoesNotContain(testHash, redacted, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(testPhone, redacted, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("[redacted]", redacted, StringComparison.Ordinal);
+
+            tg.Dispose();
+
+            string afterDispose = TelegramHubAdapter.RedactSecrets($"error with {testHash} and {testPhone}");
+            Assert.Contains(testHash, afterDispose, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(testPhone, afterDispose, StringComparison.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void SetupHtml_RejectsSvgQrAndEscapesSingleQuotesWithoutInnerHtmlInterpolation()
+        {
+            string? dir = Path.GetDirectoryName(typeof(TelegramAdapterTests).Assembly.Location);
+            string? htmlPath = null;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                string candidate = Path.Combine(dir, "src", "AnnaHub.Server", "wwwroot", "setup", "index.html");
+                if (File.Exists(candidate))
+                {
+                    htmlPath = candidate;
+                    break;
+                }
+                dir = Directory.GetParent(dir)?.FullName;
+            }
+
+            Assert.NotNull(htmlPath);
+            string html = File.ReadAllText(htmlPath!);
+            Assert.Contains("SAFE_QR_DATA_URI_RE = /^data:image\\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/;", html, StringComparison.Ordinal);
+            Assert.Contains("replace(/'/g, '&#39;')", html, StringComparison.Ordinal);
+            Assert.DoesNotContain("el.innerHTML", html, StringComparison.Ordinal);
+            Assert.DoesNotContain("card.innerHTML", html, StringComparison.Ordinal);
+            Assert.DoesNotContain("onclick=\"editAdapter(", html, StringComparison.Ordinal);
         }
     }
 }

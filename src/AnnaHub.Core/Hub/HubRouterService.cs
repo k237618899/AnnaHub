@@ -641,38 +641,42 @@ namespace AnnaHub.Core.Hub
 
             long ts = e.Timestamp > 0 ? e.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
-            if ((e.Event == "message.created" || e.Event == "message.synced") && e.Data != null)
+            if ((e.Event == "message.created" || e.Event == "message.synced" || e.Event == "message.updated") && e.Data != null)
             {
                 bool isHistory = e.Event == "message.synced" || e.Data["is_history"]?.Value<bool>() == true;
+                bool isUpdate = e.Event == "message.updated";
                 var msg = e.Data.ToObject<HubMessageDto>();
                 if (msg != null)
                 {
                     if (string.IsNullOrEmpty(msg.Platform)) msg.Platform = e.Platform;
                     if (msg.Timestamp <= 0) msg.Timestamp = ts;
 
-                    string? clientMsgId = e.Data["client_msg_id"]?.Value<string>();
-                    if (!isHistory && msg.IsOutgoing && TryConsumePendingOutgoing(msg, clientMsgId, out var pending))
+                    if (!isUpdate)
                     {
-                        await _repository.ReplaceMessageIdAsync(
-                            msg.Platform,
-                            msg.ChatId,
-                            pending.OptimisticMessageId,
-                            msg.MessageId,
-                            msg.Timestamp,
-                            ct).ConfigureAwait(false);
-
-                        await BroadcastEventAsync(new HubEvent
+                        string? clientMsgId = e.Data["client_msg_id"]?.Value<string>();
+                        if (!isHistory && msg.IsOutgoing && TryConsumePendingOutgoing(msg, clientMsgId, out var pending))
                         {
-                            Event = "message.created",
-                            Platform = e.Platform,
-                            Timestamp = ts,
-                            Data = JToken.FromObject(msg)
-                        }, ct).ConfigureAwait(false);
-                        return;
+                            await _repository.ReplaceMessageIdAsync(
+                                msg.Platform,
+                                msg.ChatId,
+                                pending.OptimisticMessageId,
+                                msg.MessageId,
+                                msg.Timestamp,
+                                ct).ConfigureAwait(false);
+
+                            await BroadcastEventAsync(new HubEvent
+                            {
+                                Event = "message.created",
+                                Platform = e.Platform,
+                                Timestamp = ts,
+                                Data = JToken.FromObject(msg)
+                            }, ct).ConfigureAwait(false);
+                            return;
+                        }
                     }
 
                     var outcome = await _repository.UpsertMessageAsync(msg, ct).ConfigureAwait(false);
-                    if (isHistory || !outcome.Inserted)
+                    if (!isUpdate && (isHistory || !outcome.Inserted))
                     {
                         return;
                     }

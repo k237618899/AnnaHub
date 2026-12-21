@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Contracts;
 using AnnaHub.Core.Hub;
+using AnnaHub.Server.Security;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
@@ -110,15 +111,13 @@ namespace AnnaHub.Server.Endpoints
                 return;
             }
 
-            string? expectedToken = config["Hub:AdapterToken"] ?? Environment.GetEnvironmentVariable("ANNAHUB_ADAPTER_TOKEN");
-            if (string.IsNullOrWhiteSpace(expectedToken))
+            if (!MediaAccessAuth.IsAdapterTokenConfigured(config))
             {
                 context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                 return;
             }
 
-            string? provided = context.Request.Headers["X-Adapter-Token"].ToString();
-            if (string.IsNullOrEmpty(provided) || !string.Equals(provided, expectedToken, StringComparison.Ordinal))
+            if (!MediaAccessAuth.HasValidAdapterAccess(context, config))
             {
                 context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                 return;

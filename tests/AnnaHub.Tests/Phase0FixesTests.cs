@@ -108,21 +108,78 @@ namespace AnnaHub.Tests
         {
             Assert.True(MediaProxyService.TryExtractLocalMediaId("/media/abc123.png?token=xyz", out string id1));
             Assert.Equal("abc123.png", id1);
-            Assert.True(MediaProxyService.TryExtractLocalMediaId("http://localhost:5100/media/def456.jpg?token=1", out string id2));
-            Assert.Equal("def456.jpg", id2);
-            Assert.True(MediaProxyService.TryExtractLocalMediaId("media:ghi789.mp4", out string id3));
-            Assert.Equal("ghi789.mp4", id3);
+            Assert.True(MediaProxyService.TryExtractLocalMediaId("media/abc123.png?token=xyz", out string id1b));
+            Assert.Equal("abc123.png", id1b);
 
+            // Absolute URL must NOT match unless allowedHubOrigin matches.
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("http://localhost:5100/media/def456.jpg?token=1", out _));
+            Assert.True(MediaProxyService.TryExtractLocalMediaId(
+                "http://localhost:5100/media/def456.jpg?token=1",
+                out string id2,
+                out string? tok2,
+                new Uri("http://localhost:5100")));
+            Assert.Equal("def456.jpg", id2);
+            Assert.Equal("1", tok2);
+
+            // Missing token, unauthenticated media:, proxy_*, proxy endpoint, and traversal must be rejected.
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("/media/abc123.png", out _));
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("media:ghi789.mp4", out _));
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("/media/proxy_deadbeef.jpg?token=xyz", out _));
             Assert.False(MediaProxyService.TryExtractLocalMediaId("/media/proxy/image?url=https://example.com/a.png", out _));
-            Assert.False(MediaProxyService.TryExtractLocalMediaId("/media/../secret.key", out _));
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("/media/../secret.key?token=xyz", out _));
             Assert.False(MediaProxyService.TryExtractLocalMediaId("media:../secret.key", out _));
 
             string tempDir = Path.Combine(Path.GetTempPath(), "annahub-store-trav-" + Guid.NewGuid().ToString("N"));
             try
             {
-                var service = new MediaProxyService(tempDir, "test-secret");
+                var service = new MediaProxyService(tempDir, "test-secret", new MediaProxyOptions { MaxClientUploadBytes = 10 });
                 Assert.Null(await service.ReadCachedMediaAsync("../secret.key"));
                 Assert.Null(await service.ReadCachedMediaAsync(".media-signing-key"));
+
+                // Proxy cache files must never be readable via ReadCachedMediaAsync.
+                string proxyFile = Path.Combine(tempDir, "proxy_abc123.jpg");
+                await File.WriteAllBytesAsync(proxyFile, Png(1, 2, 3));
+                Assert.Null(await service.ReadCachedMediaAsync("proxy_abc123.jpg"));
+
+                // Byte cap must be enforced before reading file contents.
+                await using var ms = new MemoryStream(Png(1, 2, 3, 4, 5, 6, 7, 8));
+                var (bigId, bigUrl) = await service.SaveUploadAsync(ms, "big.png", "image/png", maxBytesOverride: 64);
+                var tooLargeEx = await Assert.ThrowsAsync<MediaValidationException>(() => service.ReadCachedMediaAsync(bigId, maxBytes: 10));
+                Assert.True(tooLargeEx.TooLarge);
+
+                // LocalOutgoingMediaResolver negative regression cases.
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = $"/media/{bigId}" }, service));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = $"/media/{bigId}?token=wrong" }, service));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", FileId = $"media:{bigId}" }, service));
+                string proxyToken = service.CreateToken("proxy_abc123.jpg");
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = $"/media/proxy_abc123.jpg?token={proxyToken}" }, service));
+                var oversizedOutEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = bigUrl }, service));
+                Assert.IsType<MediaValidationException>(oversizedOutEx.InnerException);
+
+                // Foreign absolute URL with /media/<id>?token=... must NOT be hijacked as local media.
+                var foreignRes = await LocalOutgoingMediaResolver.ResolveAsync(
+                    new HubSegmentDto { Type = "image", Url = $"https://other.example{bigUrl}" },
+                    service);
+                Assert.Equal(OutgoingMediaKind.RemoteUrl, foreignRes.Kind);
+                Assert.Equal($"https://other.example{bigUrl}", foreignRes.RawValue);
+
+                // Bare FileId without token must NOT read from local cache.
+                var bareRes = await LocalOutgoingMediaResolver.ResolveAsync(
+                    new HubSegmentDto { Type = "image", FileId = bigId },
+                    service);
+                Assert.Equal(OutgoingMediaKind.Other, bareRes.Kind);
+                Assert.Null(bareRes.Media);
+
+                // Malformed base64 must throw clear InvalidOperationException.
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = "base64://!!!not-valid!!!" }, service));
+                await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    LocalOutgoingMediaResolver.ResolveAsync(new HubSegmentDto { Type = "image", Url = "data:image/png;base64,!!!not-valid!!!" }, service));
             }
             finally
             {
@@ -255,7 +312,7 @@ namespace AnnaHub.Tests
                     new[]
                     {
                         new HubSegmentDto { Type = "image", Url = mediaUrl },
-                        new HubSegmentDto { Type = "audio", FileId = $"media:{mediaId}" },
+                        new HubSegmentDto { Type = "audio", Url = mediaUrl },
                         new HubSegmentDto { Type = "video", Url = "data:video/mp4;base64,QUJD" },
                         new HubSegmentDto { Type = "file", Url = "base64://WFla" }
                     },

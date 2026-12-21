@@ -603,46 +603,13 @@ namespace AnnaHub.Core.Adapters.OneBot11
 
         private async Task<string> ResolveOutgoingMediaFileAsync(HubSegmentDto seg, CancellationToken ct)
         {
-            if (_mediaStore != null)
+            var resolution = await LocalOutgoingMediaResolver.ResolveAsync(seg, _mediaStore, ct: ct).ConfigureAwait(false);
+            return resolution.Kind switch
             {
-                string? localId = null;
-                if (MediaProxyService.TryExtractLocalMediaId(seg.FileId, out var fromFileId))
-                {
-                    localId = fromFileId;
-                }
-                else if (MediaProxyService.TryExtractLocalMediaId(seg.Url, out var fromUrl))
-                {
-                    localId = fromUrl;
-                }
-                else if (!string.IsNullOrWhiteSpace(seg.FileId) && MediaProxyService.IsSafeMediaId(seg.FileId))
-                {
-                    localId = seg.FileId;
-                }
-
-                if (!string.IsNullOrEmpty(localId))
-                {
-                    var cached = await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
-                    if (cached != null && cached.Data.Length > 0)
-                    {
-                        return $"base64://{Convert.ToBase64String(cached.Data)}";
-                    }
-                }
-            }
-
-            string raw = !string.IsNullOrEmpty(seg.Url) ? seg.Url : (seg.FileId ?? string.Empty);
-            if (raw.StartsWith("base64://", StringComparison.OrdinalIgnoreCase))
-            {
-                return raw;
-            }
-            if (raw.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-            {
-                int b64Idx = raw.IndexOf(";base64,", StringComparison.OrdinalIgnoreCase);
-                if (b64Idx >= 0)
-                {
-                    return $"base64://{raw.Substring(b64Idx + ";base64,".Length)}";
-                }
-            }
-            return raw;
+                OutgoingMediaKind.LocalBytes or OutgoingMediaKind.Base64Bytes => $"base64://{resolution.RawBase64}",
+                OutgoingMediaKind.RemoteUrl or OutgoingMediaKind.Other => resolution.RawValue ?? string.Empty,
+                _ => string.Empty
+            };
         }
 
         private static bool IsHttpUrl(string? value)

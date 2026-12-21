@@ -79,6 +79,8 @@ namespace AnnaHub.Core.Adapters.Telegram
         public const string DefaultSessionFileName = "telegram.session";
 
         private static int _loggerConfigured;
+        private static readonly object SecretsLock = new();
+        private static readonly Dictionary<string, int> ActiveSecretRefCounts = new(StringComparer.Ordinal);
 
         private sealed record TelegramMediaRef(
             Photo? Photo,
@@ -97,11 +99,11 @@ namespace AnnaHub.Core.Adapters.Telegram
         private readonly ConcurrentDictionary<string, TelegramMediaRef> _mediaRefs = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _cachedMediaUrls = new(StringComparer.Ordinal);
 
+        private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
         private readonly object _authLock = new();
         private TaskCompletionSource<string>? _pendingPasswordTcs;
         private TaskCompletionSource<string>? _pendingCodeTcs;
-        private string? _queuedPassword;
-        private string? _queuedCode;
+        private bool _secretsRegistered;
 
         private WTelegram.Client? _client;
         private CancellationTokenSource? _cts;
@@ -124,6 +126,7 @@ namespace AnnaHub.Core.Adapters.Telegram
             _sessionPath = ResolveSessionPath(config.SessionPath);
 
             EnsureSafeWTelegramLogger();
+            RegisterConfigSecrets();
         }
 
         public string Platform => HubPlatforms.Telegram;
@@ -179,30 +182,50 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     string rawKind = rest.Substring(0, sep).Trim().ToLowerInvariant();
                     string rawId = rest.Substring(sep + 1).Trim();
-                    if ((rawKind is "user" or "chat" or "channel") &&
-                        long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                    if (rawKind is not ("user" or "chat" or "channel"))
                     {
-                        kind = rawKind;
-                        return true;
+                        return false;
                     }
-                    return false;
+                    return TryParseAndNormalizeId(rawId, rawKind, out kind, out id);
                 }
 
-                if (long.TryParse(rest.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
-                {
-                    kind = "user";
-                    return true;
-                }
-                return false;
+                return TryParseAndNormalizeId(rest.Trim(), "user", out kind, out id);
             }
 
-            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+            return TryParseAndNormalizeId(trimmed, "user", out kind, out id);
+        }
+
+        private static bool TryParseAndNormalizeId(string rawId, string defaultKind, out string kind, out long id)
+        {
+            kind = string.Empty;
+            id = 0;
+            if (string.IsNullOrWhiteSpace(rawId)) return false;
+
+            if (rawId.StartsWith("-100", StringComparison.Ordinal) &&
+                long.TryParse(rawId.Substring(4), NumberStyles.None, CultureInfo.InvariantCulture, out long channelId) &&
+                channelId > 0)
             {
-                kind = "user";
+                kind = "channel";
+                id = channelId;
                 return true;
             }
 
-            return false;
+            if (!long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ||
+                parsed == long.MinValue)
+            {
+                return false;
+            }
+
+            if (parsed < 0)
+            {
+                kind = "chat";
+                id = Math.Abs(parsed);
+                return true;
+            }
+
+            kind = defaultKind;
+            id = parsed;
+            return true;
         }
 
         public static bool TryParseMessageId(string? messageId, out int tgMessageId)
@@ -264,9 +287,9 @@ namespace AnnaHub.Core.Adapters.Telegram
             return Path.Combine(Directory.GetCurrentDirectory(), "media-cache", ".telegram", DefaultSessionFileName);
         }
 
-        public void SubmitTwoFactorPassword(string password)
+        public bool SubmitTwoFactorPassword(string password)
         {
-            if (string.IsNullOrEmpty(password)) return;
+            if (string.IsNullOrEmpty(password)) return false;
 
             TaskCompletionSource<string>? tcs;
             lock (_authLock)
@@ -274,17 +297,16 @@ namespace AnnaHub.Core.Adapters.Telegram
                 tcs = _pendingPasswordTcs;
                 if (tcs == null || tcs.Task.IsCompleted)
                 {
-                    _queuedPassword = password;
-                    return;
+                    return false;
                 }
             }
 
-            tcs.TrySetResult(password);
+            return tcs.TrySetResult(password);
         }
 
-        public void SubmitVerificationCode(string code)
+        public bool SubmitVerificationCode(string code)
         {
-            if (string.IsNullOrWhiteSpace(code)) return;
+            if (string.IsNullOrWhiteSpace(code)) return false;
             string trimmed = code.Trim();
 
             TaskCompletionSource<string>? tcs;
@@ -293,91 +315,94 @@ namespace AnnaHub.Core.Adapters.Telegram
                 tcs = _pendingCodeTcs;
                 if (tcs == null || tcs.Task.IsCompleted)
                 {
-                    _queuedCode = trimmed;
-                    return;
+                    return false;
                 }
             }
 
-            tcs.TrySetResult(trimmed);
+            return tcs.TrySetResult(trimmed);
         }
 
-        public Task StartAsync(CancellationToken ct = default)
+        public async Task StartAsync(CancellationToken ct = default)
         {
-            if (_status is AdapterStatus.Connected or AdapterStatus.Connecting)
+            await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+            try
             {
-                return Task.CompletedTask;
-            }
+                if (_status is AdapterStatus.Connected or AdapterStatus.Connecting)
+                {
+                    return;
+                }
 
-            if (_config.ApiId <= 0 || string.IsNullOrWhiteSpace(_config.ApiHash))
-            {
-                _status = AdapterStatus.Error;
-                _authPrompt = "Telegram apiId and apiHash are required.";
+                if (_config.ApiId <= 0 || string.IsNullOrWhiteSpace(_config.ApiHash))
+                {
+                    _status = AdapterStatus.Error;
+                    _authPrompt = "Telegram apiId and apiHash are required.";
+                    EmitStatus();
+                    return;
+                }
+
+                RegisterConfigSecrets();
+                _status = AdapterStatus.Connecting;
+                _qrCodeData = null;
+                _requiresTwoFactorPassword = false;
+                _authPrompt = "Connecting to Telegram...";
                 EmitStatus();
-                return Task.CompletedTask;
+
+                _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                var runToken = _cts.Token;
+                _authTask = Task.Run(() => RunClientLoopAsync(runToken), runToken);
             }
-
-            _status = AdapterStatus.Connecting;
-            _qrCodeData = null;
-            _requiresTwoFactorPassword = false;
-            _authPrompt = "Connecting to Telegram...";
-            EmitStatus();
-
-            _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var runToken = _cts.Token;
-            _authTask = Task.Run(() => RunClientLoopAsync(runToken), runToken);
-            return Task.CompletedTask;
+            finally
+            {
+                _lifecycleLock.Release();
+            }
         }
 
         public async Task StopAsync(CancellationToken ct = default)
         {
-            var cts = _cts;
-            _cts = null;
+            await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                cts?.Cancel();
-            }
-            catch
-            {
-            }
-
-            CancelPendingAuthPrompts();
-
-            var authTask = _authTask;
-            _authTask = null;
-            if (authTask != null)
-            {
+                var cts = _cts;
+                _cts = null;
                 try
                 {
-                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    waitCts.CancelAfter(TimeSpan.FromSeconds(5));
-                    await authTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                    cts?.Cancel();
                 }
                 catch
                 {
                 }
-            }
 
-            var client = Interlocked.Exchange(ref _client, null);
-            if (client != null)
+                CancelPendingAuthPrompts();
+
+                var authTask = _authTask;
+                _authTask = null;
+                if (authTask != null)
+                {
+                    try
+                    {
+                        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        waitCts.CancelAfter(TimeSpan.FromSeconds(5));
+                        await authTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                DetachAndDisposeClient(Interlocked.Exchange(ref _client, null));
+                cts?.Dispose();
+                UnregisterConfigSecrets();
+
+                _qrCodeData = null;
+                _requiresTwoFactorPassword = false;
+                _authPrompt = null;
+                _status = AdapterStatus.Disconnected;
+                EmitStatus();
+            }
+            finally
             {
-                try
-                {
-                    client.OnUpdates -= OnUpdatesAsync;
-                    client.OnOther -= OnOtherAsync;
-                    client.Dispose();
-                }
-                catch
-                {
-                }
+                _lifecycleLock.Release();
             }
-
-            cts?.Dispose();
-
-            _qrCodeData = null;
-            _requiresTwoFactorPassword = false;
-            _authPrompt = null;
-            _status = AdapterStatus.Disconnected;
-            EmitStatus();
         }
 
         public void Dispose()
@@ -390,10 +415,24 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
             }
             CancelPendingAuthPrompts();
-            var client = Interlocked.Exchange(ref _client, null);
-            client?.Dispose();
+            DetachAndDisposeClient(Interlocked.Exchange(ref _client, null));
+            UnregisterConfigSecrets();
             _cts?.Dispose();
             _cts = null;
+        }
+
+        private void DetachAndDisposeClient(WTelegram.Client? client)
+        {
+            if (client == null) return;
+            try
+            {
+                client.OnUpdates -= OnUpdatesAsync;
+                client.OnOther -= OnOtherAsync;
+                client.Dispose();
+            }
+            catch
+            {
+            }
         }
 
         private async Task RunClientLoopAsync(CancellationToken ct)
@@ -406,6 +445,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     Directory.CreateDirectory(sessionDir);
                 }
+                RestrictSessionPermissions(_sessionPath);
 
                 client = new WTelegram.Client(ConfigCallback);
                 client.OnUpdates += OnUpdatesAsync;
@@ -413,18 +453,17 @@ namespace AnnaHub.Core.Adapters.Telegram
                 _client = client;
 
                 await client.ConnectAsync().ConfigureAwait(false);
+                RestrictSessionPermissions(_sessionPath);
                 ct.ThrowIfCancellationRequested();
 
-                User? user = null;
-
-                if (_config.AuthMode == "phone" && !string.IsNullOrWhiteSpace(_config.PhoneNumber))
+                User? user = await TryResumeExistingSessionAsync(client, ct).ConfigureAwait(false);
+                if (user == null)
                 {
-                    user = await LoginWithPhoneAsync(client, _config.PhoneNumber!, ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    user = await TryResumeExistingSessionAsync(client, ct).ConfigureAwait(false);
-                    if (user == null)
+                    if (_config.AuthMode == "phone" && !string.IsNullOrWhiteSpace(_config.PhoneNumber))
+                    {
+                        user = await LoginWithPhoneAsync(client, _config.PhoneNumber!, ct).ConfigureAwait(false);
+                    }
+                    else
                     {
                         user = await LoginWithQrAnd2FaAsync(client, ct).ConfigureAwait(false);
                     }
@@ -435,6 +474,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                     throw new InvalidOperationException("Telegram login did not return an authorized user.");
                 }
 
+                RestrictSessionPermissions(_sessionPath);
                 _users[user.id] = user;
                 SelfId = FormatUserChatId(user.id);
                 SelfDisplayName = BuildUserDisplayName(user);
@@ -456,7 +496,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                     // Best-effort initial directory sync
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 // Clean shutdown
             }
@@ -473,15 +513,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 if (ct.IsCancellationRequested && client != null && ReferenceEquals(_client, client))
                 {
                     Interlocked.CompareExchange(ref _client, null, client);
-                    try
-                    {
-                        client.OnUpdates -= OnUpdatesAsync;
-                        client.OnOther -= OnOtherAsync;
-                        client.Dispose();
-                    }
-                    catch
-                    {
-                    }
+                    DetachAndDisposeClient(client);
                 }
             }
         }
@@ -543,14 +575,10 @@ namespace AnnaHub.Core.Adapters.Telegram
                 }
                 else if (string.Equals(needed, "password", StringComparison.OrdinalIgnoreCase))
                 {
-                    _qrCodeData = null;
-                    _requiresTwoFactorPassword = true;
-                    _authPrompt = "Enter your Telegram Two-Step Verification (2FA) password.";
-                    _status = AdapterStatus.QrRequired;
-                    EmitStatus();
-
-                    string password = await WaitForPasswordAsync(ct).ConfigureAwait(false);
-                    needed = await client.Login(password).ConfigureAwait(false);
+                    needed = await PromptPasswordWithRetryAsync(
+                        hint: null,
+                        async password => await client.Login(password).ConfigureAwait(false),
+                        ct).ConfigureAwait(false);
                 }
                 else
                 {
@@ -600,16 +628,30 @@ namespace AnnaHub.Core.Adapters.Telegram
 
         private async Task<User> CompleteTwoFactorAsync(WTelegram.Client client, CancellationToken ct)
         {
+            var passwordInfo = await client.Account_GetPassword().ConfigureAwait(false);
+            return await PromptPasswordWithRetryAsync(
+                passwordInfo.hint,
+                async password =>
+                {
+                    var currentInfo = await client.Account_GetPassword().ConfigureAwait(false);
+                    var srp = await WTelegram.Client.InputCheckPassword(currentInfo, password).ConfigureAwait(false);
+                    var auth = await client.Auth_CheckPassword(srp).ConfigureAwait(false);
+                    return client.LoginAlreadyDone(auth);
+                },
+                ct).ConfigureAwait(false);
+        }
+
+        private async Task<T> PromptPasswordWithRetryAsync<T>(
+            string? hint,
+            Func<string, Task<T>> submitAsync,
+            CancellationToken ct)
+        {
             string? prefixError = null;
+            string hintPart = !string.IsNullOrWhiteSpace(hint) ? $" (hint: {hint})" : string.Empty;
+
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                var passwordInfo = await client.Account_GetPassword().ConfigureAwait(false);
-
-                string hintPart = !string.IsNullOrWhiteSpace(passwordInfo.hint)
-                    ? $" (hint: {passwordInfo.hint})"
-                    : string.Empty;
-
                 _qrCodeData = null;
                 _requiresTwoFactorPassword = true;
                 _authPrompt = prefixError != null
@@ -619,60 +661,69 @@ namespace AnnaHub.Core.Adapters.Telegram
                 EmitStatus();
 
                 string password = await WaitForPasswordAsync(ct).ConfigureAwait(false);
+                RegisterSensitiveValue(password);
                 try
                 {
-                    var srp = await WTelegram.Client.InputCheckPassword(passwordInfo, password).ConfigureAwait(false);
-                    var auth = await client.Auth_CheckPassword(srp).ConfigureAwait(false);
-                    return client.LoginAlreadyDone(auth);
+                    return await submitAsync(password).ConfigureAwait(false);
                 }
                 catch (RpcException ex) when (ex.Message.StartsWith("PASSWORD_HASH_INVALID", StringComparison.OrdinalIgnoreCase))
                 {
                     prefixError = "Incorrect 2FA password.";
                 }
+                finally
+                {
+                    UnregisterSensitiveValue(password);
+                }
             }
         }
 
-        private Task<string> WaitForPasswordAsync(CancellationToken ct)
+        private async Task<string> WaitForPasswordAsync(CancellationToken ct)
         {
+            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (_authLock)
             {
-                if (!string.IsNullOrEmpty(_queuedPassword))
-                {
-                    string pwd = _queuedPassword;
-                    _queuedPassword = null;
-                    return Task.FromResult(pwd);
-                }
-
-                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pendingPasswordTcs = tcs;
-                var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-                return tcs.Task.ContinueWith(t =>
+            }
+
+            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            try
+            {
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_authLock)
                 {
-                    reg.Dispose();
-                    return t.GetAwaiter().GetResult();
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    if (ReferenceEquals(_pendingPasswordTcs, tcs))
+                    {
+                        _pendingPasswordTcs = null;
+                    }
+                }
             }
         }
 
-        private Task<string> WaitForVerificationCodeAsync(CancellationToken ct)
+        private async Task<string> WaitForVerificationCodeAsync(CancellationToken ct)
         {
+            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (_authLock)
             {
-                if (!string.IsNullOrEmpty(_queuedCode))
-                {
-                    string code = _queuedCode;
-                    _queuedCode = null;
-                    return Task.FromResult(code);
-                }
-
-                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 _pendingCodeTcs = tcs;
-                var reg = ct.Register(() => tcs.TrySetCanceled(ct));
-                return tcs.Task.ContinueWith(t =>
+            }
+
+            using var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+            try
+            {
+                return await tcs.Task.ConfigureAwait(false);
+            }
+            finally
+            {
+                lock (_authLock)
                 {
-                    reg.Dispose();
-                    return t.GetAwaiter().GetResult();
-                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                    if (ReferenceEquals(_pendingCodeTcs, tcs))
+                    {
+                        _pendingCodeTcs = null;
+                    }
+                }
             }
         }
 
@@ -686,8 +737,6 @@ namespace AnnaHub.Core.Adapters.Telegram
                 codeTcs = _pendingCodeTcs;
                 _pendingPasswordTcs = null;
                 _pendingCodeTcs = null;
-                _queuedPassword = null;
-                _queuedCode = null;
             }
 
             pwdTcs?.TrySetCanceled();
@@ -788,13 +837,58 @@ namespace AnnaHub.Core.Adapters.Telegram
                         case UpdateEditMessage uem when uem.message is Message emsg:
                         {
                             var dto = await MapMessageAsync(emsg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
-                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            if (dto != null) EmitMessageEvent("message.updated", dto);
                             break;
                         }
                         case UpdateEditChannelMessage uecm when uecm.message is Message ecmsg:
                         {
                             var dto = await MapMessageAsync(ecmsg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
-                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            if (dto != null) EmitMessageEvent("message.updated", dto);
+                            break;
+                        }
+                        case UpdateReadHistoryInbox urhi:
+                        {
+                            string readChatId = PeerToChatId(urhi.peer);
+                            if (!string.IsNullOrEmpty(readChatId))
+                            {
+                                if (urhi.still_unread_count == 0)
+                                {
+                                    await _repository.MarkChatReadAsync(Platform, readChatId, CancellationToken.None).ConfigureAwait(false);
+                                }
+                                EventReceived?.Invoke(this, new HubAdapterEvent
+                                {
+                                    Platform = Platform,
+                                    Event = "message.read",
+                                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                    Data = new JObject
+                                    {
+                                        ["chat_id"] = readChatId,
+                                        ["max_id"] = FormatMessageId(urhi.max_id),
+                                        ["still_unread_count"] = urhi.still_unread_count
+                                    }
+                                });
+                            }
+                            break;
+                        }
+                        case UpdateReadChannelInbox urchi:
+                        {
+                            string readChannelId = FormatChannelChatId(urchi.channel_id);
+                            if (urchi.still_unread_count == 0)
+                            {
+                                await _repository.MarkChatReadAsync(Platform, readChannelId, CancellationToken.None).ConfigureAwait(false);
+                            }
+                            EventReceived?.Invoke(this, new HubAdapterEvent
+                            {
+                                Platform = Platform,
+                                Event = "message.read",
+                                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                Data = new JObject
+                                {
+                                    ["chat_id"] = readChannelId,
+                                    ["max_id"] = FormatMessageId(urchi.max_id),
+                                    ["still_unread_count"] = urchi.still_unread_count
+                                }
+                            });
                             break;
                         }
                         case UpdateDeleteMessages udm when udm.messages != null:
@@ -1123,9 +1217,16 @@ namespace AnnaHub.Core.Adapters.Telegram
         {
             if (string.IsNullOrWhiteSpace(mediaIdOrUrl)) return null;
 
-            if (_mediaStore != null && MediaProxyService.TryExtractLocalMediaId(mediaIdOrUrl, out string localId))
+            if (LocalOutgoingMediaResolver.IsLocalHubMediaCandidate(mediaIdOrUrl))
             {
-                return await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
+                var resolution = await LocalOutgoingMediaResolver.ResolveSourceAsync(
+                    mediaIdOrUrl,
+                    declaredMimeType: null,
+                    fileName: null,
+                    _mediaStore,
+                    maxBytes: MaxAutoDownloadBytes,
+                    ct: ct).ConfigureAwait(false);
+                return resolution.Media;
             }
 
             if (_mediaRefs.TryGetValue(mediaIdOrUrl, out var mediaRef))
@@ -1388,35 +1489,12 @@ namespace AnnaHub.Core.Adapters.Telegram
 
         private async Task<AdapterMediaResult?> LoadOutgoingMediaAsync(HubSegmentDto seg, CancellationToken ct)
         {
-            string? source = !string.IsNullOrWhiteSpace(seg.Url) ? seg.Url : seg.FileId;
-            if (string.IsNullOrWhiteSpace(source)) return null;
-
-            if (source.StartsWith("base64://", StringComparison.OrdinalIgnoreCase))
-            {
-                byte[] data = Convert.FromBase64String(source.Substring("base64://".Length));
-                string mime = !string.IsNullOrWhiteSpace(seg.MimeType) ? seg.MimeType : "application/octet-stream";
-                return new AdapterMediaResult(data, mime, seg.FileName);
-            }
-
-            if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-            {
-                int comma = source.IndexOf(',');
-                if (comma > 0)
-                {
-                    string meta = source.Substring(5, comma - 5);
-                    string mime = meta.Split(';')[0];
-                    if (string.IsNullOrWhiteSpace(mime)) mime = seg.MimeType ?? "application/octet-stream";
-                    byte[] data = Convert.FromBase64String(source.Substring(comma + 1));
-                    return new AdapterMediaResult(data, mime, seg.FileName);
-                }
-            }
-
-            if (_mediaStore != null && MediaProxyService.TryExtractLocalMediaId(source, out string localId))
-            {
-                return await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
-            }
-
-            return null;
+            var resolution = await LocalOutgoingMediaResolver.ResolveAsync(
+                seg,
+                _mediaStore,
+                maxBytes: MaxAutoDownloadBytes,
+                ct: ct).ConfigureAwait(false);
+            return resolution.Media;
         }
 
         private async Task<InputPeer> ResolveInputPeerAsync(string chatId, CancellationToken ct)
@@ -1550,6 +1628,97 @@ namespace AnnaHub.Core.Adapters.Telegram
             }
         }
 
+        private void RegisterConfigSecrets()
+        {
+            if (_secretsRegistered) return;
+            _secretsRegistered = true;
+            RegisterSensitiveValue(_config.ApiHash);
+            RegisterSensitiveValue(_config.PhoneNumber);
+        }
+
+        private void UnregisterConfigSecrets()
+        {
+            if (!_secretsRegistered) return;
+            _secretsRegistered = false;
+            UnregisterSensitiveValue(_config.ApiHash);
+            UnregisterSensitiveValue(_config.PhoneNumber);
+        }
+
+        private static void RegisterSensitiveValue(string? value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length < 4) return;
+            lock (SecretsLock)
+            {
+                ActiveSecretRefCounts.TryGetValue(value, out int count);
+                ActiveSecretRefCounts[value] = count + 1;
+            }
+        }
+
+        private static void UnregisterSensitiveValue(string? value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length < 4) return;
+            lock (SecretsLock)
+            {
+                if (!ActiveSecretRefCounts.TryGetValue(value, out int count)) return;
+                if (count <= 1)
+                {
+                    ActiveSecretRefCounts.Remove(value);
+                }
+                else
+                {
+                    ActiveSecretRefCounts[value] = count - 1;
+                }
+            }
+        }
+
+        public static string RedactSecrets(string? input)
+        {
+            if (string.IsNullOrEmpty(input)) return string.Empty;
+            string result = input;
+            string[] snapshot;
+            lock (SecretsLock)
+            {
+                if (ActiveSecretRefCounts.Count == 0) return result;
+                snapshot = ActiveSecretRefCounts.Keys.ToArray();
+            }
+
+            foreach (string secret in snapshot)
+            {
+                if (secret.Length >= 4 && result.Contains(secret, StringComparison.OrdinalIgnoreCase))
+                {
+                    result = result.Replace(secret, "[redacted]", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+
+            return result;
+        }
+
+        private static void RestrictSessionPermissions(string sessionPath)
+        {
+            if (OperatingSystem.IsWindows()) return;
+            try
+            {
+                string? sessionDir = Path.GetDirectoryName(sessionPath);
+                if (!string.IsNullOrWhiteSpace(sessionDir) && Directory.Exists(sessionDir))
+                {
+                    File.SetUnixFileMode(
+                        sessionDir,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                }
+
+                if (File.Exists(sessionPath))
+                {
+                    File.SetUnixFileMode(
+                        sessionPath,
+                        UnixFileMode.UserRead | UnixFileMode.UserWrite);
+                }
+            }
+            catch
+            {
+                // Best-effort hardening on filesystems that do not support POSIX permissions.
+            }
+        }
+
         private static void EnsureSafeWTelegramLogger()
         {
             if (Interlocked.CompareExchange(ref _loggerConfigured, 1, 0) != 0)
@@ -1568,7 +1737,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     return;
                 }
-                Console.Error.WriteLine($"[WTelegram:{lvl}] {str}");
+                Console.Error.WriteLine($"[WTelegram:{lvl}] {RedactSecrets(str)}");
             };
         }
 
@@ -1583,7 +1752,7 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
                 msg = msg.Replace(_config.PhoneNumber, "[redacted]", StringComparison.OrdinalIgnoreCase);
             }
-            return msg;
+            return RedactSecrets(msg);
         }
 
         private void EmitMessageEvent(string eventName, HubMessageDto dto)

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Core.Adapters.OneBot11;
@@ -22,6 +23,14 @@ namespace AnnaHub.Server.Endpoints
 {
     public static class AdminEndpoints
     {
+        private static readonly Regex PlatformNameRegex = new("^[a-z0-9_-]{1,32}$", RegexOptions.Compiled);
+
+        private static bool TryNormalizePlatform(string? raw, out string normalized)
+        {
+            normalized = (raw ?? string.Empty).Trim().ToLowerInvariant();
+            return PlatformNameRegex.IsMatch(normalized);
+        }
+
         public sealed record LoginRequest(string Password);
         public sealed record PasskeyRegisterRequest(string ChallengeId, AuthenticatorAttestationRawResponse Attestation, string? DeviceName);
         public sealed record PasskeyLoginRequest(string ChallengeId, AuthenticatorAssertionRawResponse Assertion);
@@ -180,7 +189,11 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
                 var configs = await repo.GetAdapterConfigsAsync(ct).ConfigureAwait(false);
                 var cfg = configs.FirstOrDefault(c => string.Equals(c.Platform, normalizedPlatform, StringComparison.OrdinalIgnoreCase));
                 if (cfg == null)
@@ -224,7 +237,11 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
                 string rawJson = req.Config.ValueKind == JsonValueKind.Undefined ? "{}" : req.Config.GetRawText();
                 string encrypted = secretBox.Encrypt(rawJson);
 
@@ -269,7 +286,11 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                string normalizedPlatform = platform.Trim().ToLowerInvariant();
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
                 var existing = router.GetAdapter(normalizedPlatform);
                 if (existing != null)
                 {
@@ -293,7 +314,12 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
+                var adapter = router.GetAdapter(normalizedPlatform);
                 if (adapter == null)
                 {
                     return Results.NotFound(new { error = "Adapter not registered." });
@@ -316,7 +342,12 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
+                var adapter = router.GetAdapter(normalizedPlatform);
                 if (adapter == null)
                 {
                     return Results.NotFound(new { error = "Adapter not registered." });
@@ -329,13 +360,19 @@ namespace AnnaHub.Server.Endpoints
 
                 if (!string.IsNullOrEmpty(req?.Password))
                 {
-                    interactive.SubmitTwoFactorPassword(req.Password);
+                    if (!interactive.SubmitTwoFactorPassword(req.Password))
+                    {
+                        return Results.Conflict(new { error = "Adapter is not currently awaiting a 2FA password." });
+                    }
                     return Results.Ok(new { ok = true, submitted = "password" });
                 }
 
                 if (!string.IsNullOrWhiteSpace(req?.Code))
                 {
-                    interactive.SubmitVerificationCode(req.Code);
+                    if (!interactive.SubmitVerificationCode(req.Code))
+                    {
+                        return Results.Conflict(new { error = "Adapter is not currently awaiting a verification code." });
+                    }
                     return Results.Ok(new { ok = true, submitted = "code" });
                 }
 
@@ -349,7 +386,12 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Unauthorized();
                 }
 
-                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (!TryNormalizePlatform(platform, out string normalizedPlatform))
+                {
+                    return Results.BadRequest(new { error = "Invalid platform name." });
+                }
+
+                var adapter = router.GetAdapter(normalizedPlatform);
                 if (adapter == null)
                 {
                     return Results.NotFound(new { error = "Adapter not found." });

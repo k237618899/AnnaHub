@@ -228,6 +228,58 @@ namespace AnnaHub.Tests
         }
 
         [Fact]
+        public async Task MessageUpdated_UpsertsAndBroadcastsEvenWhenAlreadyStored()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var broadcasted = new List<HubEvent>();
+            router.RegisterClient((evt, _) =>
+            {
+                broadcasted.Add(evt);
+                return Task.CompletedTask;
+            });
+
+            var original = new HubMessageDto
+            {
+                Platform = HubPlatforms.Telegram,
+                ChatId = "telegram:user:42",
+                MessageId = "telegram:100",
+                SenderId = "telegram:user:42",
+                SenderName = "Alice",
+                Timestamp = 1_700_000_000_000,
+                Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "before" } }
+            };
+            await repo.UpsertMessageAsync(original);
+
+            var edited = new HubMessageDto
+            {
+                Platform = HubPlatforms.Telegram,
+                ChatId = "telegram:user:42",
+                MessageId = "telegram:100",
+                SenderId = "telegram:user:42",
+                SenderName = "Alice",
+                Timestamp = 1_700_000_001_000,
+                Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "after edit" } }
+            };
+
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Telegram,
+                Event = "message.updated",
+                Timestamp = 1_700_000_001_000,
+                Data = JToken.FromObject(edited)
+            });
+
+            var page = await repo.ListMessagesAsync(HubPlatforms.Telegram, "telegram:user:42", null, 10);
+            Assert.Single(page.Items);
+            Assert.Equal("after edit", page.Items[0].Segments[0].Text);
+
+            var evt = Assert.Single(broadcasted);
+            Assert.Equal("message.updated", evt.Event);
+            Assert.Equal("after edit", evt.Data?["segments"]?[0]?["text"]?.Value<string>());
+        }
+
+        [Fact]
         public async Task ResolvePlatform_DynamicallyMatchesRegisteredTelegramAdapter()
         {
             var repo = new InMemoryHubRepository();

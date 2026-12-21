@@ -17,7 +17,11 @@ namespace AnnaHub.Core.Media
 {
     public interface IHubMediaStore
     {
-        Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default);
+        long MaxOutgoingReadBytes { get; }
+        bool ValidateToken(string mediaId, string? token);
+        Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default)
+            => ReadCachedMediaAsync(mediaId, MaxOutgoingReadBytes, ct);
+        Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, long maxBytes, CancellationToken ct = default);
     }
 
     public sealed record MediaFileResult(string FilePath, string MimeType);
@@ -119,6 +123,8 @@ namespace AnnaHub.Core.Media
         public long MaxUploadBytes => _options.MaxUploadBytes;
 
         public long MaxClientUploadBytes => _options.MaxClientUploadBytes;
+
+        public long MaxOutgoingReadBytes => _options.MaxClientUploadBytes;
 
         private static byte[] LoadOrCreateSigningKey(string cacheDir, string? signingSecret)
         {
@@ -257,67 +263,185 @@ namespace AnnaHub.Core.Media
             return !mediaId.Contains("..", StringComparison.Ordinal);
         }
 
-        public static bool TryExtractLocalMediaId(string? reference, out string mediaId)
+        public static bool IsProxyCacheFile(string? mediaId)
+            => !string.IsNullOrEmpty(mediaId) && mediaId.StartsWith("proxy_", StringComparison.OrdinalIgnoreCase);
+
+        internal static bool IsLocalProxyEndpointPath(string reference, Uri? allowedHubOrigin)
         {
-            mediaId = string.Empty;
             if (string.IsNullOrWhiteSpace(reference)) return false;
-
             string trimmed = reference.Trim();
-            string candidate;
-            if (trimmed.StartsWith("media:", StringComparison.OrdinalIgnoreCase))
+            string path;
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
             {
-                candidate = trimmed.Substring("media:".Length);
-                int cut = candidate.IndexOfAny(new[] { '?', '#' });
-                if (cut >= 0) candidate = candidate.Substring(0, cut);
-                candidate = Uri.UnescapeDataString(candidate).Trim('/');
-            }
-            else
-            {
-                string path;
-                if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
-                {
-                    if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-                        !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return false;
-                    }
-                    path = uri.AbsolutePath;
-                }
-                else
-                {
-                    path = trimmed;
-                    int cut = path.IndexOfAny(new[] { '?', '#' });
-                    if (cut >= 0) path = path.Substring(0, cut);
-                }
-
-                if (!path.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) ||
-                    path.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase))
+                if (allowedHubOrigin == null) return false;
+                if (!string.Equals(uri.Scheme, allowedHubOrigin.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(uri.Host, allowedHubOrigin.Host, StringComparison.OrdinalIgnoreCase) ||
+                    uri.Port != allowedHubOrigin.Port)
                 {
                     return false;
                 }
-
-                candidate = Uri.UnescapeDataString(path.Substring("/media/".Length)).Trim('/');
+                path = uri.AbsolutePath;
+            }
+            else
+            {
+                int cut = trimmed.IndexOfAny(new[] { '?', '#' });
+                path = cut >= 0 ? trimmed.Substring(0, cut) : trimmed;
             }
 
-            if (candidate.Contains('/', StringComparison.Ordinal) ||
+            return path.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase) ||
+                   path.StartsWith("media/proxy/", StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool TryParseLocalMediaPathAndQuery(
+            string reference,
+            Uri? allowedHubOrigin,
+            out string rawMediaSegment,
+            out string? token)
+        {
+            rawMediaSegment = string.Empty;
+            token = null;
+            if (string.IsNullOrWhiteSpace(reference)) return false;
+
+            string trimmed = reference.Trim();
+            if (trimmed.StartsWith("media:", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string path;
+            string query = string.Empty;
+            if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+            {
+                if (allowedHubOrigin == null) return false;
+                if (!string.Equals(uri.Scheme, allowedHubOrigin.Scheme, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(uri.Host, allowedHubOrigin.Host, StringComparison.OrdinalIgnoreCase) ||
+                    uri.Port != allowedHubOrigin.Port)
+                {
+                    return false;
+                }
+                path = uri.AbsolutePath;
+                query = uri.Query;
+            }
+            else
+            {
+                int hashIdx = trimmed.IndexOf('#');
+                string noFrag = hashIdx >= 0 ? trimmed.Substring(0, hashIdx) : trimmed;
+                int qIdx = noFrag.IndexOf('?');
+                path = qIdx >= 0 ? noFrag.Substring(0, qIdx) : noFrag;
+                query = qIdx >= 0 ? noFrag.Substring(qIdx) : string.Empty;
+            }
+
+            string prefix;
+            if (path.StartsWith("/media/", StringComparison.OrdinalIgnoreCase))
+            {
+                prefix = "/media/";
+            }
+            else if (path.StartsWith("media/", StringComparison.OrdinalIgnoreCase))
+            {
+                prefix = "media/";
+            }
+            else
+            {
+                return false;
+            }
+
+            if (path.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase) ||
+                path.StartsWith("media/proxy/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string escaped = path.Substring(prefix.Length).TrimEnd('/');
+            try
+            {
+                rawMediaSegment = Uri.UnescapeDataString(escaped);
+            }
+            catch (UriFormatException)
+            {
+                rawMediaSegment = escaped;
+            }
+
+            token = ExtractQueryParam(query, "token");
+            return true;
+        }
+
+        private static string? ExtractQueryParam(string query, string key)
+        {
+            if (string.IsNullOrEmpty(query)) return null;
+            string q = query[0] == '?' ? query.Substring(1) : query;
+            if (q.Length == 0) return null;
+
+            foreach (string part in q.Split('&', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string name = part.Substring(0, eq);
+                if (!string.Equals(name, key, StringComparison.OrdinalIgnoreCase)) continue;
+                string val = part.Substring(eq + 1);
+                try
+                {
+                    return Uri.UnescapeDataString(val);
+                }
+                catch (UriFormatException)
+                {
+                    return val;
+                }
+            }
+            return null;
+        }
+
+        public static bool TryExtractLocalMediaId(string? reference, out string mediaId)
+            => TryExtractLocalMediaId(reference, out mediaId, out _, allowedHubOrigin: null);
+
+        public static bool TryExtractLocalMediaId(
+            string? reference,
+            out string mediaId,
+            out string? token,
+            Uri? allowedHubOrigin = null)
+        {
+            mediaId = string.Empty;
+            token = null;
+            if (!TryParseLocalMediaPathAndQuery(reference ?? string.Empty, allowedHubOrigin, out string candidate, out string? parsedToken))
+            {
+                return false;
+            }
+
+            if (string.IsNullOrWhiteSpace(parsedToken) ||
+                candidate.Contains('/', StringComparison.Ordinal) ||
                 candidate.Contains('\\', StringComparison.Ordinal) ||
-                !IsSafeMediaId(candidate))
+                !IsSafeMediaId(candidate) ||
+                IsProxyCacheFile(candidate))
             {
                 return false;
             }
 
             mediaId = candidate;
+            token = parsedToken;
             return true;
         }
 
-        public async Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default)
+        public Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default)
+            => ReadCachedMediaAsync(mediaId, MaxOutgoingReadBytes, ct);
+
+        public async Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, long maxBytes, CancellationToken ct = default)
         {
-            if (!IsSafeMediaId(mediaId)) return null;
+            if (!IsSafeMediaId(mediaId) || IsProxyCacheFile(mediaId)) return null;
             string safeId = Path.GetFileName(mediaId);
             string sourcePath = Path.Combine(_cacheDir, safeId);
             if (!File.Exists(sourcePath))
             {
                 return null;
+            }
+
+            if (maxBytes > 0)
+            {
+                long length = new FileInfo(sourcePath).Length;
+                if (length > maxBytes)
+                {
+                    throw new MediaValidationException(
+                        $"Cached media '{safeId}' exceeds the maximum allowed size of {maxBytes} bytes.",
+                        tooLarge: true);
+                }
             }
 
             byte[] data = await File.ReadAllBytesAsync(sourcePath, ct).ConfigureAwait(false);

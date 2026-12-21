@@ -33,8 +33,8 @@ namespace AnnaHub.Core.Hub
     {
         bool RequiresTwoFactorPassword { get; }
         string? AuthPrompt { get; }
-        void SubmitTwoFactorPassword(string password);
-        void SubmitVerificationCode(string code);
+        bool SubmitTwoFactorPassword(string password);
+        bool SubmitVerificationCode(string code);
     }
 
     public interface IPlatformAdapter

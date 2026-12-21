@@ -118,6 +118,31 @@ namespace AnnaHub.Tests
         }
 
         [Fact]
+        public void MediaFileInspector_ClassifiesAndroidGenericFtypAsM4aWhenAudioDeclared()
+        {
+            static byte[] FtypHeader(string brand)
+            {
+                byte[] header = new byte[16];
+                Encoding.ASCII.GetBytes("ftyp").CopyTo(header, 4);
+                Encoding.ASCII.GetBytes(brand).CopyTo(header, 8);
+                return header;
+            }
+
+            foreach (string brand in new[] { "isom", "mp42", "mp41" })
+            {
+                byte[] header = FtypHeader(brand);
+                Assert.Equal(".m4a", MediaFileInspector.ResolveUploadExtension(header, "audio/mp4", "voice.bin"));
+                Assert.Equal(".m4a", MediaFileInspector.ResolveUploadExtension(header, "audio/x-m4a", "voice.bin"));
+                Assert.Equal(".m4a", MediaFileInspector.ResolveUploadExtension(header, "application/octet-stream", "voice.m4a"));
+                Assert.Equal(".mp4", MediaFileInspector.ResolveUploadExtension(header, "video/mp4", "clip.mp4"));
+                Assert.Throws<MediaValidationException>(() =>
+                    MediaFileInspector.ResolveUploadExtension(header, "text/html", "clip.mp4"));
+                Assert.Throws<MediaValidationException>(() =>
+                    MediaFileInspector.ResolveUploadExtension(header, "image/svg+xml", "voice.m4a"));
+            }
+        }
+
+        [Fact]
         public async Task MediaProxyService_UploadRejectsActiveAndMismatchedContent()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "annahub-media-upload-" + Guid.NewGuid().ToString("N"));

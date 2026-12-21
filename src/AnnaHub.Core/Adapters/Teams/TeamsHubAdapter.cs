@@ -354,69 +354,49 @@ namespace AnnaHub.Core.Adapters.Teams
             var resolved = new List<HubSegmentDto>(segments.Count);
             foreach (var seg in segments)
             {
-                if (seg != null && seg.Type == "image" && _mediaStore != null)
+                if (seg != null && seg.Type == "image")
                 {
-                    string? localId = null;
-                    if (MediaProxyService.TryExtractLocalMediaId(seg.FileId, out var fromFileId))
+                    var resolution = await LocalOutgoingMediaResolver.ResolveAsync(seg, _mediaStore, ct: ct).ConfigureAwait(false);
+                    if (resolution.Kind is OutgoingMediaKind.LocalBytes or OutgoingMediaKind.Base64Bytes && resolution.Media != null)
                     {
-                        localId = fromFileId;
-                    }
-                    else if (MediaProxyService.TryExtractLocalMediaId(seg.Url, out var fromUrl))
-                    {
-                        localId = fromUrl;
-                    }
-                    else if (!string.IsNullOrWhiteSpace(seg.FileId) && MediaProxyService.IsSafeMediaId(seg.FileId))
-                    {
-                        localId = seg.FileId;
-                    }
-
-                    if (!string.IsNullOrEmpty(localId))
-                    {
-                        var cached = await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
-                        if (cached != null && cached.Data.Length > 0)
+                        resolved.Add(new HubSegmentDto
                         {
-                            resolved.Add(new HubSegmentDto
-                            {
-                                Type = "image",
-                                Url = Convert.ToBase64String(cached.Data),
-                                MimeType = !string.IsNullOrWhiteSpace(cached.MimeType) ? cached.MimeType : (seg.MimeType ?? "image/png")
-                            });
-                            continue;
-                        }
+                            Type = "image",
+                            Url = Convert.ToBase64String(resolution.Media.Data),
+                            MimeType = !string.IsNullOrWhiteSpace(resolution.Media.MimeType) ? resolution.Media.MimeType : (seg.MimeType ?? "image/png")
+                        });
+                        continue;
                     }
-                }
 
-                if (seg != null && seg.Type == "image" && !string.IsNullOrEmpty(seg.Url) &&
-                    (seg.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
-                     seg.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-                {
-                    try
+                    if (resolution.Kind == OutgoingMediaKind.RemoteUrl && !string.IsNullOrEmpty(resolution.RawValue))
                     {
-                        using var resp = await _httpClient.GetAsync(seg.Url, ct).ConfigureAwait(false);
-                        if (resp.IsSuccessStatusCode)
+                        try
                         {
-                            byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-                            string mime = resp.Content.Headers.ContentType?.MediaType ?? seg.MimeType ?? "image/png";
-                            resolved.Add(new HubSegmentDto
+                            using var resp = await _httpClient.GetAsync(resolution.RawValue, ct).ConfigureAwait(false);
+                            if (resp.IsSuccessStatusCode)
                             {
-                                Type = "image",
-                                Url = Convert.ToBase64String(bytes),
-                                MimeType = mime
-                            });
-                            continue;
+                                byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                                string mime = resp.Content.Headers.ContentType?.MediaType ?? seg.MimeType ?? "image/png";
+                                resolved.Add(new HubSegmentDto
+                                {
+                                    Type = "image",
+                                    Url = Convert.ToBase64String(bytes),
+                                    MimeType = mime
+                                });
+                                continue;
+                            }
                         }
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.WriteLine($"[Teams] failed downloading outgoing image: {ex.Message}");
-                    }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[Teams] failed downloading outgoing image: {ex.Message}");
+                        }
 
-                    resolved.Add(new HubSegmentDto { Type = "text", Text = "[圖片]" });
+                        resolved.Add(new HubSegmentDto { Type = "text", Text = "[圖片]" });
+                        continue;
+                    }
                 }
-                else
-                {
-                    resolved.Add(seg!);
-                }
+
+                resolved.Add(seg!);
             }
 
             return BuildGraphBody(resolved);

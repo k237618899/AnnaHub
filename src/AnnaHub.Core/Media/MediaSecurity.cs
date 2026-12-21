@@ -255,7 +255,7 @@ namespace AnnaHub.Core.Media
         /// <summary>
         /// Returns an extension only when the byte signature is recognized; otherwise null.
         /// </summary>
-        public static string? DetectExtension(ReadOnlySpan<byte> header, string? fileName = null)
+        public static string? DetectExtension(ReadOnlySpan<byte> header, string? fileName = null, string? declaredMime = null)
         {
             if (StartsWith(header, 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)) return ".png";
             if (StartsWith(header, 0xFF, 0xD8, 0xFF)) return ".jpg";
@@ -287,6 +287,16 @@ namespace AnnaHub.Core.Media
                 if (brand is "M4A " or "M4B ") return ".m4a";
                 if (brand is "avif" or "avis") return ".avif";
                 if (brand is "heic" or "heix" or "hevc" or "hevx" or "mif1" or "msf1") return ".heic";
+                if (brand is "isom" or "mp42" or "mp41")
+                {
+                    string? normalizedMime = NormalizeMimeType(declaredMime);
+                    string ext = Path.GetExtension(fileName ?? string.Empty);
+                    if (normalizedMime is "audio/mp4" or "audio/x-m4a" ||
+                        string.Equals(ext, ".m4a", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return ".m4a";
+                    }
+                }
                 return ".mp4";
             }
             if (StartsWith(header, 0x50, 0x4B, 0x03, 0x04))
@@ -312,7 +322,7 @@ namespace AnnaHub.Core.Media
                 throw new MediaValidationException("Upload is empty");
             }
 
-            string? detected = DetectExtension(header, fileName);
+            string? detected = DetectExtension(header, fileName, declaredMime);
             if (detected != null) return detected;
 
             string? normalized = NormalizeMimeType(declaredMime);
