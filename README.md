@@ -2,7 +2,7 @@
 
 **AnnaHub** 是為 [AnnaMessagerNext](https://github.com/k237618899/AnnaMessager) 打造的獨立多 IM 聚合後端閘道（C# / .NET 10 + PostgreSQL 19 + FFmpeg NVENC + Sidecars）。
 
-透過 **單一 WebSocket（`/ws`）** 與 **HTTP 媒體代理（`/media`）**，讓 Windows 10 Mobile（Lumia 950 XL）、Android 傳統翻蓋機（Sharp SH-02L）與桌面端只需維持一條連線，即可統一收發 **QQ（OneBot 11）**、**Microsoft Teams** 與 **WhatsApp（`whatsmeow`）** 的訊息、目錄與歷史紀錄。
+透過 **單一 WebSocket（`/ws`）** 與 **HTTP 媒體代理（`/media`）**，讓 Windows 10 Mobile（Lumia 950 XL）、Android 傳統翻蓋機（Sharp SH-02L）與桌面端只需維持一條連線，即可統一收發 **QQ（OneBot 11）**、**Microsoft Teams**、**WhatsApp（`whatsmeow`）** 與 **Telegram（`WTelegramClient`）** 的訊息、目錄與歷史紀錄。
 
 ---
 
@@ -10,10 +10,11 @@
 
 | 平台 | 整合方式 | 狀態 | 特色 |
 |---|---|---|---|
-| **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新 |
+| **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新、`base64://` 本機媒體外發 |
 | **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（`--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
-| **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、上傳端點 `X-Adapter-Token` 驗證 |
-| **LINE** | Rust Sidecar（`line-rs`） | ⏳ 計畫中 | 預留 `/internal/adapter` 協議 |
+| **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、外發與上傳端點 `X-Adapter-Token` 驗證（跨源重定向剝離） |
+| **Telegram** | 內建 `TelegramHubAdapter`（`WTelegramClient` + `QRCoder`） | ✅ 已可用 | `/setup` 網頁即時 **QR 掃碼登入 + 2FA 密碼互動驗證**（可選手機驗證碼模式）、`-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯（`message.updated`）／已讀回執、媒體自動快取、Unix `0700`/`0600` session 權限與日誌機敏值遮罩 |
+| **LINE** | Sidecar（低優先級評估） | 🧪 已完成 Spike | 評估結論：`evex-dev/linejs` / `softnetics/line-rs` 活躍但非官方方案有封號風險；Chrome Extension 預計 2027-01-26 停用（影響 `beeper/line`）；WeChat 暫不實作 |
 
 ---
 
@@ -22,13 +23,14 @@
 - **統一 WebSocket 協議（`/ws`）**：單連線 RPC + 推播事件（`message.created`、`chat.updated`、`platform.status`），內建 `outcome.Inserted` 去重與 `message.synced` 靜音歷史同步，避免重啟或歷史回填時狂發通知。
 - **PostgreSQL 19 持久化存儲**：`hub_chats`、`hub_messages`（`JSONB` segments + `pg_trgm` 搜尋）、`hub_contacts`、`hub_groups`、`hub_adapters`（AES-GCM 加密設定）。
 - **媒體快取與 GPU 硬體轉碼代理（`/media`）**：
-  - `/media/upload` 與 `/media/{mediaId}` 使用持久化 Docker Volume（`media_cache:/app/media-cache`），重啟／重建容器不遺失圖片。
+  - `POST /media/client-upload`（`ANNAHUB_CLIENT_TOKEN` fail-closed、預設上限 25 MB）、`/media/upload`（`ANNAHUB_ADAPTER_TOKEN`）與 `/media/{mediaId}` 使用持久化 Docker Volume（`media_cache:/app/media-cache`），重啟／重建容器不遺失檔案。
+  - 內建 `LocalOutgoingMediaResolver` 統一處理外發媒體（強制驗證 HMAC `token=`、拒絕 `proxy_*` 外洩、Linux `file://` 相對路徑修正，並支援 Android M4A `ftyp` `isom`/`mp42` 辨識為 `.m4a`）。
   - `/media/proxy/{kind}`（`image` / `audio` / `video`）支援 **NVIDIA Quadro / CUDA + `h264_nvenc`** 自動偵測與 `libx264` CPU 自動回退，輸出 WP10M 相容的 H.264 `Constrained Baseline` + `yuv420p` + `+faststart` MP4。
   - 內建 per-hash 鎖與 `.tmp` 原子寫入，上游 `400/403/404/410`（如 QQ `rkey` 過期）時支援依 `chat_id`/`msg_id`/`file_id` 自動刷新重試。
-  - 內建 TTL（預設 72 小時）與容量上限 LRU 清理（預設 512 MB）。
+  - 內建 TTL（預設 72 小時）與容量上限 LRU 清理（預設 512 MB），自動跳過 dotfiles 與子目錄（保護 `.telegram/telegram.session`）。
 - **Web 管理後台（`/setup`）**：
   - 預設限制內網存取（`ADMIN_ALLOW_LAN_ONLY=true`），支援管理員密碼登入與 WebAuthn Passkey。
-  - 動態管理 QQ / Teams / WhatsApp 帳號、即時狀態徽章、WhatsApp PNG QR 掃碼與自動輪詢。
+  - 動態管理 QQ / Teams / WhatsApp / Telegram 帳號、即時狀態徽章、PNG/JPEG/GIF/WebP QR 掃碼、Telegram 2FA 互動輸入與自動輪詢（嚴格 DOM 建立與 `platform` 名稱白名單防 XSS）。
 
 ---
 
@@ -110,7 +112,9 @@ docker compose --profile whatsapp up -d --build
 | `ANNAHUB_HWACCEL` | `auto` | 影片轉碼硬體加速模式：`auto`、`nvenc`、`cpu` |
 | `ANNAHUB_MEDIA_CACHE_MAX_MB` | `512` | `/app/media-cache` LRU 容量上限（MB） |
 | `ANNAHUB_MEDIA_CACHE_TTL_HOURS` | `72` | 媒體快取檔案保留時間（小時） |
-| `ANNAHUB_MEDIA_MAX_UPLOAD_MB` | `100` | `/media/upload` 單檔大小上限（MB） |
+| `ANNAHUB_MEDIA_MAX_UPLOAD_MB` | `100` | `/media/upload`（Sidecar）單檔大小上限（MB） |
+| `ANNAHUB_MEDIA_MAX_CLIENT_UPLOAD_MB` | `25` | `/media/client-upload`（客戶端）單檔大小上限（MB） |
+| `TELEGRAM_SESSION_PATH` | `/data/telegram/telegram.session` | Telegram MTProto session 檔路徑（建議掛載持久化 Volume `tg_data:/data/telegram`） |
 
 ---
 
@@ -120,12 +124,12 @@ docker compose --profile whatsapp up -d --build
 AnnaHub/
 ├── src/
 │   ├── AnnaHub.Contracts/      # netstandard1.4 共享 DTO（與 AnnaMessagerNext 同步）
-│   ├── AnnaHub.Core/           # Hub 路由、PostgreSQL 儲存、媒體代理、QQ / Teams Adapter
+│   ├── AnnaHub.Core/           # Hub 路由、PostgreSQL 儲存、媒體代理、QQ / Teams / Telegram Adapter
 │   └── AnnaHub.Server/         # ASP.NET Core 服務、WS / HTTP 端點、/setup 後台 UI
 ├── adapters/
 │   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
 ├── tests/
-│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 34 項全數通過，涵蓋媒體安全、路由去重與合約序列化）
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 54 項全數通過，涵蓋媒體安全、路由去重、Telegram 與合約序列化）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
 

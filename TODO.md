@@ -1,5 +1,24 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.2.0` — 2026-12-21)
+
+- [x] **客戶端媒體上傳與跨平台修復**：
+  - [x] 新增 `POST /media/client-upload`（`ANNAHUB_CLIENT_TOKEN` fail-closed，預設上限 25 MB）與 `IHubMediaStore` 內部快取讀取介面。
+  - [x] 統一 `LocalOutgoingMediaResolver`（OneBot11 / Teams / Telegram 共用），強制驗證 HMAC `token=`、拒絕 `media:` / `proxy_*` 外洩與未驗證外部 URL，並加上讀取容量上限。
+  - [x] 修復 `OneBot11HubAdapter` `data: null` 導致的 `JValue` 崩潰；修復 **Linux Docker 上 `Uri.TryCreate("/media/...", UriKind.Absolute)` 誤判為 `file://`** 導致圖片／語音發送失敗的問題。
+  - [x] 修復 Android `MediaRecorder` 產生的通用 `ftyp`（`isom`/`mp42`/`mp41`）在宣告 `audio/mp4`/`.m4a` 時被誤判成 `.mp4` 的問題。
+  - [x] 修復 PostgreSQL `22021` UTF-8 `0x00` 錯誤：`PgHubRepository.StripJsonNul` 採反斜線奇偶掃描（保留字面文字 `\u0000` 不破 JSON），並於 `BuildChatKey` / `BuildMessageKey` / 聯絡人 / 群組統一套用 `StripNul`。
+- [x] **內建 Telegram Adapter（`WTelegramClient` 4.4.13 + `QRCoder` 1.10.0）**：
+  - [x] `/setup` 支援 **QR 掃碼登入 + 2FA 密碼互動驗證**（`POST /setup/api/adapters/{platform}/auth-input`，無等待提示時回 `409 Conflict`，不殘留明文密碼），並支援可選手機驗證碼模式。
+  - [x] 支援 `-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯（`message.updated`）／已讀回執、媒體自動快取與 `tg_data:/data/telegram` 持久化。
+  - [x] 啟停鎖定防競態、主動遮罩日誌中的 `apiHash`/電話/2FA 密碼，以及 Linux `0700`/`0600` session 權限限制。
+- [x] **安全性與路由強化**：
+  - [x] `/internal/adapter` 改為 fail-closed（`503`）且採常數時間比對；`GET /media/{mediaId}` 支援 `X-Adapter-Token`（仍強制驗證 HMAC `token=`）；`wa-adapter` 外發抓本機 `/media/` 補上 `X-Adapter-Token` 並加 `CheckRedirect` 跨源剝離。
+  - [x] `/setup/index.html` 移除 `innerHTML` / inline 事件與 `data:image/svg+xml` XSS 風險，`AdminEndpoints` 加入 `{platform}` 名稱白名單（`400`）。
+  - [x] `HubRouterService`：`ResolvePlatform` 改動態查 `_adapters.ContainsKey`、文字回音去重視窗收緊為 `30s` 且跳過空文字、補充例外日誌與斷線 `platform.status` 廣播。
+- [x] **LINE 可行性 Spike（低優先級存檔）**：完成評估（`evex-dev/linejs` / `softnetics/line-rs` 活躍但具封號風險；Chrome Extension 預計 2027-01-26 停用影響 `beeper/line`；WeChat 暫不實作）。
+- [x] **單元測試**：`AnnaHub.Tests` **54/54** 全數通過。
+
 ## 已完成里程碑 (`v0.1.0`)
 
 - [x] **核心架構與資料庫**：完成 `AnnaHub.Contracts`、`AnnaHub.Core`、`AnnaHub.Server`，整合 **PostgreSQL 19**（`JSONB` segments、`pg_trgm` 搜尋、加密 Adapter 設定、`pgdata` 持久化）。
@@ -27,7 +46,11 @@
 
 ## 待辦與後續計畫
 
-- [ ] **LINE Sidecar（`adapters/line-adapter`）**：使用 Rust + `line-rs` 接入 `/internal/adapter`，支援 QR / PIN 配對、聯絡人與群組同步。
+- [ ] **LINE Sidecar（`adapters/line-adapter`，低優先級）**：視未來副號測試需求評估 `softnetics/line-rs` 或 `evex-dev/linejs` 接入 `/internal/adapter`（WeChat 暫不實作）。
+- [ ] **Telegram 進階整理與體驗**：
+  - [ ] 將 `TelegramHubAdapter.cs` 拆分為設定／認證／訊息映射／ID 解析模組。
+  - [ ] 補齊外發語音 `DocumentAttributeAudio` voice 旗標與更完整的貼圖轉碼。
+- [ ] **管理後台機密遮罩**：`GET /setup/api/adapters/{platform}` 對 `apiHash` / `accessToken` 改採遮罩回傳（留空保留原值）。
 - [ ] **WhatsApp 進階功能**：
   - [ ] 開機後首次點開舊歷史媒體仍需等待記憶體 LRU 重新同步；可評估跨重啟的持久化索引或預取策略。
   - [ ] 將 `ON_DEMAND` 的進度百分比與更細緻的 ETA 回饋延伸到管理後台。
