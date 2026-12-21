@@ -35,6 +35,7 @@ builder.Services.AddSingleton(_ => new MediaProxyService(
     Path.Combine(builder.Environment.ContentRootPath, "media-cache"),
     mediaSecret,
     MediaProxyOptions.FromEnvironment()));
+builder.Services.AddSingleton<IHubMediaStore>(sp => sp.GetRequiredService<MediaProxyService>());
 
 var app = builder.Build();
 
@@ -45,6 +46,8 @@ if (!string.IsNullOrWhiteSpace(pgConn))
 
     var router = app.Services.GetRequiredService<HubRouterService>();
     var secretBox = app.Services.GetRequiredService<SecretBox>();
+    var mediaProxy = app.Services.GetRequiredService<MediaProxyService>();
+    var mediaStore = app.Services.GetRequiredService<IHubMediaStore>();
     var configs = await repo.GetAdapterConfigsAsync();
     foreach (var cfg in configs)
     {
@@ -52,7 +55,7 @@ if (!string.IsNullOrWhiteSpace(pgConn))
         try
         {
             string rawJson = secretBox.Decrypt(cfg.ConfigJsonEncrypted);
-            var adapter = AdminEndpoints.CreateBuiltInAdapter(cfg.Platform, rawJson, repo);
+            var adapter = AdminEndpoints.CreateBuiltInAdapter(cfg.Platform, rawJson, repo, mediaStore, mediaProxy);
             if (adapter != null)
             {
                 router.RegisterAdapter(adapter);

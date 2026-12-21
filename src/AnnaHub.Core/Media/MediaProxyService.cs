@@ -11,9 +11,15 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using AnnaHub.Core.Hub;
 
 namespace AnnaHub.Core.Media
 {
+    public interface IHubMediaStore
+    {
+        Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default);
+    }
+
     public sealed record MediaFileResult(string FilePath, string MimeType);
 
     public sealed record MediaProxyResult(
@@ -23,7 +29,7 @@ namespace AnnaHub.Core.Media
         string? Error = null,
         bool Rejected = false);
 
-    public sealed class MediaProxyService
+    public sealed class MediaProxyService : IHubMediaStore
     {
         private readonly string _cacheDir;
         private readonly byte[] _hmacKey;
@@ -112,6 +118,8 @@ namespace AnnaHub.Core.Media
 
         public long MaxUploadBytes => _options.MaxUploadBytes;
 
+        public long MaxClientUploadBytes => _options.MaxClientUploadBytes;
+
         private static byte[] LoadOrCreateSigningKey(string cacheDir, string? signingSecret)
         {
             if (!string.IsNullOrWhiteSpace(signingSecret))
@@ -181,8 +189,10 @@ namespace AnnaHub.Core.Media
             Stream content,
             string? fileName,
             string? mimeType,
-            CancellationToken ct = default)
+            CancellationToken ct = default,
+            long? maxBytesOverride = null)
         {
+            long maxBytes = maxBytesOverride ?? _options.MaxUploadBytes;
             string tmpPath = Path.Combine(_cacheDir, $".upload-{Guid.NewGuid():N}.tmp");
             try
             {
@@ -194,7 +204,7 @@ namespace AnnaHub.Core.Media
                     while ((read = await content.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
                     {
                         total += read;
-                        if (total > _options.MaxUploadBytes)
+                        if (total > maxBytes)
                         {
                             throw new MediaValidationException("Upload exceeds the configured size limit", tooLarge: true);
                         }
@@ -237,7 +247,7 @@ namespace AnnaHub.Core.Media
             return offset == buffer.Length ? buffer : buffer.AsSpan(0, offset).ToArray();
         }
 
-        private static bool IsSafeMediaId(string mediaId)
+        public static bool IsSafeMediaId(string mediaId)
         {
             if (string.IsNullOrEmpty(mediaId) || mediaId.Length > 200 || mediaId[0] == '.') return false;
             foreach (char c in mediaId)
@@ -245,6 +255,74 @@ namespace AnnaHub.Core.Media
                 if (!char.IsLetterOrDigit(c) && c != '.' && c != '_' && c != '-') return false;
             }
             return !mediaId.Contains("..", StringComparison.Ordinal);
+        }
+
+        public static bool TryExtractLocalMediaId(string? reference, out string mediaId)
+        {
+            mediaId = string.Empty;
+            if (string.IsNullOrWhiteSpace(reference)) return false;
+
+            string trimmed = reference.Trim();
+            string candidate;
+            if (trimmed.StartsWith("media:", StringComparison.OrdinalIgnoreCase))
+            {
+                candidate = trimmed.Substring("media:".Length);
+                int cut = candidate.IndexOfAny(new[] { '?', '#' });
+                if (cut >= 0) candidate = candidate.Substring(0, cut);
+                candidate = Uri.UnescapeDataString(candidate).Trim('/');
+            }
+            else
+            {
+                string path;
+                if (Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+                {
+                    if (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    path = uri.AbsolutePath;
+                }
+                else
+                {
+                    path = trimmed;
+                    int cut = path.IndexOfAny(new[] { '?', '#' });
+                    if (cut >= 0) path = path.Substring(0, cut);
+                }
+
+                if (!path.StartsWith("/media/", StringComparison.OrdinalIgnoreCase) ||
+                    path.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                candidate = Uri.UnescapeDataString(path.Substring("/media/".Length)).Trim('/');
+            }
+
+            if (candidate.Contains('/', StringComparison.Ordinal) ||
+                candidate.Contains('\\', StringComparison.Ordinal) ||
+                !IsSafeMediaId(candidate))
+            {
+                return false;
+            }
+
+            mediaId = candidate;
+            return true;
+        }
+
+        public async Task<AdapterMediaResult?> ReadCachedMediaAsync(string mediaId, CancellationToken ct = default)
+        {
+            if (!IsSafeMediaId(mediaId)) return null;
+            string safeId = Path.GetFileName(mediaId);
+            string sourcePath = Path.Combine(_cacheDir, safeId);
+            if (!File.Exists(sourcePath))
+            {
+                return null;
+            }
+
+            byte[] data = await File.ReadAllBytesAsync(sourcePath, ct).ConfigureAwait(false);
+            string mime = MediaFileInspector.GuessMimeType(safeId);
+            return new AdapterMediaResult(data, mime, safeId);
         }
 
         public async Task<MediaFileResult?> GetMediaAsync(

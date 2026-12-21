@@ -111,14 +111,17 @@ namespace AnnaHub.Server.Endpoints
             }
 
             string? expectedToken = config["Hub:AdapterToken"] ?? Environment.GetEnvironmentVariable("ANNAHUB_ADAPTER_TOKEN");
-            if (!string.IsNullOrEmpty(expectedToken))
+            if (string.IsNullOrWhiteSpace(expectedToken))
             {
-                string? provided = context.Request.Headers["X-Adapter-Token"].ToString();
-                if (!string.Equals(provided, expectedToken, StringComparison.Ordinal))
-                {
-                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    return;
-                }
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+
+            string? provided = context.Request.Headers["X-Adapter-Token"].ToString();
+            if (string.IsNullOrEmpty(provided) || !string.Equals(provided, expectedToken, StringComparison.Ordinal))
+            {
+                context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                return;
             }
 
             using var socket = await context.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);

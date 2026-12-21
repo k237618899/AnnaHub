@@ -242,6 +242,7 @@
     .plat-qq { background: linear-gradient(135deg, #38bdf8, #2563eb); color: #fff; }
     .plat-teams { background: linear-gradient(135deg, #818cf8, #4f46e5); color: #fff; }
     .plat-whatsapp { background: linear-gradient(135deg, #4ade80, #16a34a); color: #052e16; }
+    .plat-telegram { background: linear-gradient(135deg, #38b6f0, #26A5E4); color: #fff; }
     .plat-line { background: linear-gradient(135deg, #34d399, #059669); color: #022c22; }
     .plat-default { background: var(--surface-3); color: var(--text); }
 
@@ -433,6 +434,10 @@
             <span class="plat-icon plat-whatsapp" style="width:24px;height:24px;font-size:0.62rem;">WA</span>
             WhatsApp
           </button>
+          <button type="button" class="plat-tab" data-platform="telegram" onclick="selectPlatform('telegram')">
+            <span class="plat-icon plat-telegram" style="width:24px;height:24px;font-size:0.62rem;">TG</span>
+            Telegram
+          </button>
           <button type="button" class="plat-tab" data-platform="line" onclick="selectPlatform('line')">
             <span class="plat-icon plat-line" style="width:24px;height:24px;font-size:0.62rem;">LN</span>
             LINE
@@ -502,6 +507,27 @@
           </div>
         </div>
 
+        <!-- Telegram Form -->
+        <div id="form-telegram" class="platform-form hidden">
+          <div class="grid-2">
+            <div>
+              <label class="field-label" for="tgApiId">Telegram API ID</label>
+              <input id="tgApiId" type="number" placeholder="12345678" oninput="syncFormToJson()" />
+              <div class="field-hint">Obtain from <code>my.telegram.org/apps</code>.</div>
+            </div>
+            <div>
+              <label class="field-label" for="tgApiHash">Telegram API Hash</label>
+              <input id="tgApiHash" type="password" placeholder="32-character hex API hash" oninput="syncFormToJson()" />
+              <div class="field-hint">Stored encrypted in PostgreSQL.</div>
+            </div>
+            <div>
+              <label class="field-label" for="tgPhoneNumber">Phone Number (optional fallback)</label>
+              <input id="tgPhoneNumber" type="text" placeholder="+886912345678" oninput="syncFormToJson()" />
+              <div class="field-hint">QR login is used by default and easiest. Click <b>QR</b> on the Telegram card after saving.</div>
+            </div>
+          </div>
+        </div>
+
         <!-- LINE Form -->
         <div id="form-line" class="platform-form hidden">
           <div class="grid-2">
@@ -550,6 +576,7 @@
       qq:       { label: 'QQ (OneBot 11)', short: 'QQ', cls: 'plat-qq' },
       teams:    { label: 'Microsoft Teams', short: 'MS', cls: 'plat-teams' },
       whatsapp: { label: 'WhatsApp', short: 'WA', cls: 'plat-whatsapp' },
+      telegram: { label: 'Telegram', short: 'TG', cls: 'plat-telegram' },
       line:     { label: 'LINE', short: 'LN', cls: 'plat-line' }
     };
 
@@ -657,6 +684,16 @@
           sessionDir: document.getElementById('waSessionDir').value.trim() || '/app/data/whatsapp'
         };
       }
+      if (currentPlatform === 'telegram') {
+        const rawId = document.getElementById('tgApiId').value.trim();
+        const phone = document.getElementById('tgPhoneNumber').value.trim();
+        return {
+          apiId: rawId ? parseInt(rawId, 10) : 0,
+          apiHash: document.getElementById('tgApiHash').value.trim(),
+          authMode: phone ? 'phone' : 'qr',
+          phoneNumber: phone || ''
+        };
+      }
       if (currentPlatform === 'line') {
         return {
           sidecarUrl: document.getElementById('lineSidecarUrl').value.trim(),
@@ -680,6 +717,10 @@
       } else if (platform === 'whatsapp') {
         document.getElementById('waSidecarUrl').value = cfg.sidecarUrl || '';
         document.getElementById('waSessionDir').value = cfg.sessionDir || '';
+      } else if (platform === 'telegram') {
+        document.getElementById('tgApiId').value = cfg.apiId || '';
+        document.getElementById('tgApiHash').value = cfg.apiHash || '';
+        document.getElementById('tgPhoneNumber').value = cfg.phoneNumber || '';
       } else if (platform === 'line') {
         document.getElementById('lineSidecarUrl').value = cfg.sidecarUrl || '';
         document.getElementById('lineToken').value = cfg.authToken || '';
@@ -847,7 +888,7 @@
         await api('/adapters/' + encodeURIComponent(platform) + '/reconnect', { method: 'POST' });
         showToast('Reconnecting ' + platform.toUpperCase() + '...', 'ok');
         await loadAdapters();
-        if (platform === 'whatsapp') {
+        if (platform === 'whatsapp' || platform === 'telegram') {
           setTimeout(() => showQr(platform), 2000);
         }
       } catch (e) {
@@ -867,46 +908,133 @@
     }
 
     const qrPollTimers = {};
+
+    function stopQrPolling(platform) {
+      if (qrPollTimers[platform]) {
+        clearInterval(qrPollTimers[platform]);
+        delete qrPollTimers[platform];
+      }
+    }
+
+    async function submitAuthInput(platform, isPassword) {
+      const input = document.getElementById(`auth-input-${platform}`);
+      if (!input) return;
+      const val = input.value;
+      if (!val || !val.trim()) {
+        showToast(isPassword ? 'Please enter your 2FA password.' : 'Please enter the verification code.', 'err');
+        return;
+      }
+      const btn = document.getElementById(`auth-submit-${platform}`);
+      if (btn) btn.disabled = true;
+      try {
+        await api('/adapters/' + encodeURIComponent(platform) + '/auth-input', {
+          method: 'POST',
+          body: JSON.stringify(isPassword ? { password: val } : { code: val.trim() })
+        });
+        input.value = '';
+        showToast(isPassword ? '2FA password submitted.' : 'Verification code submitted.', 'ok');
+        setTimeout(() => showQr(platform), 1000);
+      } catch (e) {
+        showToast('Submit failed: ' + e.message, 'err');
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function renderQrState(platform, el, data) {
+      if (data.status === 'Connected') {
+        stopQrPolling(platform);
+        el.innerHTML = '<div style="color:#16a34a;font-weight:600;">Connected!</div>';
+        return true;
+      }
+
+      if (data.requires2FA) {
+        const promptText = data.authPrompt || 'Enter your Two-Step Verification (2FA) password.';
+        const existingInput = document.getElementById(`auth-input-${platform}`);
+        if (!existingInput || existingInput.dataset.kind !== 'password') {
+          el.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="font-weight:600;font-size:0.85rem;color:#111;">${esc(promptText)}</div>
+            <div style="display:flex;gap:8px;">
+              <input id="auth-input-${esc(platform)}" data-kind="password" type="password" placeholder="2FA Cloud Password" style="flex:1;background:#f3f4f6;color:#111;border:1px solid #d1d5db;" onkeydown="if(event.key==='Enter')submitAuthInput('${esc(platform)}',true)" />
+              <button id="auth-submit-${esc(platform)}" type="button" onclick="submitAuthInput('${esc(platform)}',true)">Submit</button>
+            </div>
+          </div>`;
+        } else {
+          const label = el.querySelector('div > div');
+          if (label) label.textContent = promptText;
+        }
+        return false;
+      }
+
+      if (data.qrCodeData && data.qrCodeData.startsWith('data:image/')) {
+        const promptText = data.authPrompt || `Scan with your ${platform.toUpperCase()} app (status: ${data.status})`;
+        const existingImg = el.querySelector('img');
+        if (existingImg) {
+          if (existingImg.src !== data.qrCodeData) existingImg.src = data.qrCodeData;
+          const caption = el.querySelector('.qr-caption');
+          if (caption) caption.textContent = promptText;
+        } else {
+          el.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+            <img src="${data.qrCodeData}" alt="${esc(platform)} QR" style="width:240px;height:240px;background:#fff;padding:10px;border-radius:10px;" />
+            <div class="qr-caption" style="font-size:0.8rem;color:#4b5563;">${esc(promptText)}</div>
+          </div>`;
+        }
+        return false;
+      }
+
+      if (data.authPrompt && /verification code/i.test(data.authPrompt)) {
+        const existingInput = document.getElementById(`auth-input-${platform}`);
+        if (!existingInput || existingInput.dataset.kind !== 'code') {
+          el.innerHTML = `<div style="display:flex;flex-direction:column;gap:8px;">
+            <div style="font-weight:600;font-size:0.85rem;color:#111;">${esc(data.authPrompt)}</div>
+            <div style="display:flex;gap:8px;">
+              <input id="auth-input-${esc(platform)}" data-kind="code" type="text" placeholder="Verification code" style="flex:1;background:#f3f4f6;color:#111;border:1px solid #d1d5db;" onkeydown="if(event.key==='Enter')submitAuthInput('${esc(platform)}',false)" />
+              <button id="auth-submit-${esc(platform)}" type="button" onclick="submitAuthInput('${esc(platform)}',false)">Submit</button>
+            </div>
+          </div>`;
+        }
+        return false;
+      }
+
+      if (data.qrCodeData) {
+        el.textContent = 'QR: ' + data.qrCodeData;
+        return false;
+      }
+
+      if (data.status === 'Disconnected' || data.status === 'Error') {
+        stopQrPolling(platform);
+        el.textContent = data.authPrompt
+          ? `${data.status}: ${data.authPrompt}`
+          : 'QR expired or disconnected — click Reconnect to generate a fresh QR.';
+        return false;
+      }
+
+      el.textContent = data.authPrompt || (`Status: ${data.status} (no QR required)`);
+      return false;
+    }
+
     async function showQr(platform) {
       try {
         const data = await api('/qr/' + encodeURIComponent(platform));
         const el = document.getElementById('qr-' + platform);
         if (!el) return;
         el.classList.remove('hidden');
-        if (data.qrCodeData && data.qrCodeData.startsWith('data:image/')) {
-          el.innerHTML = `<div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
-            <img src="${data.qrCodeData}" alt="${esc(platform)} QR" style="width:240px;height:240px;background:#fff;padding:10px;border-radius:10px;" />
-            <div class="muted" style="font-size:0.8rem;">Scan with your ${esc(platform.toUpperCase())} app (status: ${esc(data.status)})</div>
-          </div>`;
-          if (!qrPollTimers[platform]) {
-            qrPollTimers[platform] = setInterval(async () => {
-              const cur = document.getElementById('qr-' + platform);
-              if (!cur || cur.classList.contains('hidden')) {
-                clearInterval(qrPollTimers[platform]);
-                delete qrPollTimers[platform];
-                return;
+        const done = renderQrState(platform, el, data);
+        if (!done && !qrPollTimers[platform] && (data.status === 'QrRequired' || data.status === 'Connecting')) {
+          qrPollTimers[platform] = setInterval(async () => {
+            const cur = document.getElementById('qr-' + platform);
+            if (!cur || cur.classList.contains('hidden')) {
+              stopQrPolling(platform);
+              return;
+            }
+            try {
+              const next = await api('/qr/' + encodeURIComponent(platform));
+              const finished = renderQrState(platform, cur, next);
+              if (finished) {
+                await loadAdapters();
               }
-              try {
-                const next = await api('/qr/' + encodeURIComponent(platform));
-                if (next.status === 'Connected') {
-                  clearInterval(qrPollTimers[platform]);
-                  delete qrPollTimers[platform];
-                  cur.innerHTML = '<div style="color:#4ade80;font-weight:600;">Connected!</div>';
-                  await loadAdapters();
-                } else if (next.qrCodeData && next.qrCodeData.startsWith('data:image/')) {
-                  const img = cur.querySelector('img');
-                  if (img && img.src !== next.qrCodeData) img.src = next.qrCodeData;
-                }
-              } catch {}
-            }, 3000);
-          }
-        } else if (data.qrCodeData) {
-          el.textContent = 'QR: ' + data.qrCodeData;
-        } else {
-          if (qrPollTimers[platform]) { clearInterval(qrPollTimers[platform]); delete qrPollTimers[platform]; }
-          el.textContent = data.status === 'Disconnected'
-            ? 'QR expired or disconnected — click Reconnect to generate a fresh QR.'
-            : ('Status: ' + data.status + ' (no QR required)');
+            } catch {}
+          }, 2500);
         }
       } catch (e) {
         showToast('QR fetch failed: ' + e.message, 'err');
@@ -937,7 +1065,7 @@
         const card = document.createElement('div');
         card.className = 'adapter-card';
         const rawSub = a.selfDisplayName || a.selfId || (a.enabled ? 'Enabled (waiting for connection)' : 'Disabled');
-        const subtitle = String(rawSub).replace(/^(whatsapp|qq|teams|line):/i, '').replace(/@s\.whatsapp\.net$/i, '');
+        const subtitle = String(rawSub).replace(/^(whatsapp|qq|teams|line|telegram):(user:|chat:|channel:)?/i, '').replace(/@s\.whatsapp\.net$/i, '');
         card.innerHTML = `
           <div class="row between" style="flex-wrap:nowrap;gap:8px;">
             <div class="plat-head">

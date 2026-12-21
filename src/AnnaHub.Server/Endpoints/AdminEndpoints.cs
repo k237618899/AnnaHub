@@ -7,7 +7,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Core.Adapters.OneBot11;
 using AnnaHub.Core.Adapters.Teams;
+using AnnaHub.Core.Adapters.Telegram;
 using AnnaHub.Core.Hub;
+using AnnaHub.Core.Media;
 using AnnaHub.Core.Storage;
 using AnnaHub.Server.Security;
 using Fido2NetLib;
@@ -24,6 +26,7 @@ namespace AnnaHub.Server.Endpoints
         public sealed record PasskeyRegisterRequest(string ChallengeId, AuthenticatorAttestationRawResponse Attestation, string? DeviceName);
         public sealed record PasskeyLoginRequest(string ChallengeId, AuthenticatorAssertionRawResponse Assertion);
         public sealed record AdapterUpsertRequest(bool Enabled, JsonElement Config);
+        public sealed record AuthInputRequest(string? Password, string? Code);
 
         public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder app)
         {
@@ -155,6 +158,8 @@ namespace AnnaHub.Server.Endpoints
                         selfId = adapter?.SelfId,
                         selfDisplayName = adapter?.SelfDisplayName,
                         hasQr = !string.IsNullOrEmpty(adapter?.QrCodeData),
+                        requires2FA = adapter is IInteractiveAuthAdapter ia && ia.RequiresTwoFactorPassword,
+                        authPrompt = adapter is IInteractiveAuthAdapter iaPrompt ? iaPrompt.AuthPrompt : null,
                         updatedAtMs = cfg?.UpdatedAtMs ?? 0
                     };
                 });
@@ -210,6 +215,8 @@ namespace AnnaHub.Server.Endpoints
                 IHubRepository repo,
                 HubRouterService router,
                 SecretBox secretBox,
+                IHubMediaStore mediaStore,
+                MediaProxyService mediaProxy,
                 CancellationToken ct) =>
             {
                 if (!auth.IsAuthenticated(ctx))
@@ -238,7 +245,7 @@ namespace AnnaHub.Server.Endpoints
 
                 if (req.Enabled)
                 {
-                    var adapter = CreateBuiltInAdapter(normalizedPlatform, rawJson, repo);
+                    var adapter = CreateBuiltInAdapter(normalizedPlatform, rawJson, repo, mediaStore, mediaProxy);
                     if (adapter != null)
                     {
                         router.RegisterAdapter(adapter);
@@ -297,6 +304,44 @@ namespace AnnaHub.Server.Endpoints
                 return Results.Ok(new { ok = true, status = adapter.Status.ToString() });
             });
 
+            group.MapPost("/adapters/{platform}/auth-input", (
+                string platform,
+                AuthInputRequest req,
+                HttpContext ctx,
+                AdminAuthService auth,
+                HubRouterService router) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                var adapter = router.GetAdapter(platform.Trim().ToLowerInvariant());
+                if (adapter == null)
+                {
+                    return Results.NotFound(new { error = "Adapter not registered." });
+                }
+
+                if (adapter is not IInteractiveAuthAdapter interactive)
+                {
+                    return Results.BadRequest(new { error = "Adapter does not support interactive authentication." });
+                }
+
+                if (!string.IsNullOrEmpty(req?.Password))
+                {
+                    interactive.SubmitTwoFactorPassword(req.Password);
+                    return Results.Ok(new { ok = true, submitted = "password" });
+                }
+
+                if (!string.IsNullOrWhiteSpace(req?.Code))
+                {
+                    interactive.SubmitVerificationCode(req.Code);
+                    return Results.Ok(new { ok = true, submitted = "code" });
+                }
+
+                return Results.BadRequest(new { error = "password or code is required." });
+            });
+
             group.MapGet("/qr/{platform}", (string platform, HttpContext ctx, AdminAuthService auth, HubRouterService router) =>
             {
                 if (!auth.IsAuthenticated(ctx))
@@ -310,18 +355,28 @@ namespace AnnaHub.Server.Endpoints
                     return Results.NotFound(new { error = "Adapter not found." });
                 }
 
+                bool requires2FA = adapter is IInteractiveAuthAdapter ia && ia.RequiresTwoFactorPassword;
+                string? authPrompt = adapter is IInteractiveAuthAdapter iaPrompt ? iaPrompt.AuthPrompt : null;
+
                 return Results.Ok(new
                 {
                     platform = adapter.Platform,
                     status = adapter.Status.ToString(),
-                    qrCodeData = adapter.QrCodeData
+                    qrCodeData = adapter.QrCodeData,
+                    requires2FA,
+                    authPrompt
                 });
             });
 
             return app;
         }
 
-        public static IPlatformAdapter? CreateBuiltInAdapter(string platform, string configJson, IHubRepository repository)
+        public static IPlatformAdapter? CreateBuiltInAdapter(
+            string platform,
+            string configJson,
+            IHubRepository repository,
+            IHubMediaStore? mediaStore = null,
+            MediaProxyService? mediaProxy = null)
         {
             using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(configJson) ? "{}" : configJson);
             var root = doc.RootElement;
@@ -333,7 +388,7 @@ namespace AnnaHub.Server.Endpoints
                     string wsUrl = root.TryGetProperty("wsUrl", out var u) ? u.GetString() ?? "ws://127.0.0.1:3001" : "ws://127.0.0.1:3001";
                     string? token = root.TryGetProperty("accessToken", out var t) ? t.GetString() : null;
                     string cursorMode = root.TryGetProperty("historyCursorMode", out var cm) ? cm.GetString() ?? "auto" : "auto";
-                    return new OneBot11HubAdapter(wsUrl, token, repository, cursorMode);
+                    return new OneBot11HubAdapter(wsUrl, token, repository, cursorMode, mediaStore);
                 }
                 case "teams":
                 {
@@ -343,7 +398,12 @@ namespace AnnaHub.Server.Endpoints
                     bool useRclone = root.TryGetProperty("useRclone", out var ur)
                         ? ur.GetBoolean()
                         : remoteOrDir.Contains(':');
-                    return new TeamsHubAdapter(remoteOrDir, useRclone, repository);
+                    return new TeamsHubAdapter(remoteOrDir, useRclone, repository, mediaStore);
+                }
+                case "telegram":
+                {
+                    var tgConfig = TelegramAdapterConfig.Parse(configJson);
+                    return new TelegramHubAdapter(tgConfig, repository, mediaStore, mediaProxy);
                 }
                 default:
                     return null;

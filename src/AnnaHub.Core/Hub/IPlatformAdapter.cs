@@ -29,6 +29,14 @@ namespace AnnaHub.Core.Hub
         string MimeType,
         string? FileName = null);
 
+    public interface IInteractiveAuthAdapter
+    {
+        bool RequiresTwoFactorPassword { get; }
+        string? AuthPrompt { get; }
+        void SubmitTwoFactorPassword(string password);
+        void SubmitVerificationCode(string code);
+    }
+
     public interface IPlatformAdapter
     {
         string Platform { get; }

@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Contracts;
 using AnnaHub.Core.Hub;
+using AnnaHub.Core.Media;
 using AnnaHub.Core.Storage;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -21,6 +22,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private readonly string? _accessToken;
         private readonly IHubRepository _repository;
         private readonly string _historyCursorMode;
+        private readonly IHubMediaStore? _mediaStore;
         private readonly HttpClient _httpClient = new();
         private readonly ConcurrentDictionary<string, TaskCompletionSource<JObject>> _pendingApi = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _contactNames = new(StringComparer.Ordinal);
@@ -33,7 +35,12 @@ namespace AnnaHub.Core.Adapters.OneBot11
         private volatile string? _preferredIdCursorField;
         private int _groupSeedRunning;
 
-        public OneBot11HubAdapter(string wsUrl, string? accessToken, IHubRepository repository, string historyCursorMode = "auto")
+        public OneBot11HubAdapter(
+            string wsUrl,
+            string? accessToken,
+            IHubRepository repository,
+            string historyCursorMode = "auto",
+            IHubMediaStore? mediaStore = null)
         {
             _wsUrl = wsUrl ?? throw new ArgumentNullException(nameof(wsUrl));
             _accessToken = accessToken;
@@ -41,6 +48,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
             _historyCursorMode = string.IsNullOrWhiteSpace(historyCursorMode)
                 ? "auto"
                 : historyCursorMode.Trim().ToLowerInvariant();
+            _mediaStore = mediaStore;
         }
 
         public string Platform => HubPlatforms.Qq;
@@ -84,8 +92,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
             try
             {
                 var loginInfo = await CallApiAsync("get_login_info", new JObject(), _cts.Token).ConfigureAwait(false);
-                var data = loginInfo["data"];
-                if (data != null)
+                if (loginInfo["data"] is JObject data)
                 {
                     SelfId = $"qq:{data.Value<long>("user_id")}";
                     SelfDisplayName = data.Value<string>("nickname") ?? SelfId;
@@ -215,10 +222,11 @@ namespace AnnaHub.Core.Adapters.OneBot11
                 else if (segType == "image" || segType == "video" || segType == "file" || segType == "audio")
                 {
                     string obType = segType == "audio" ? "record" : segType;
+                    string mediaFile = await ResolveOutgoingMediaFileAsync(seg, ct).ConfigureAwait(false);
                     obSegments.Add(new JObject
                     {
                         ["type"] = obType,
-                        ["data"] = new JObject { ["file"] = seg.Url ?? seg.FileId ?? string.Empty }
+                        ["data"] = new JObject { ["file"] = mediaFile }
                     });
                 }
             }
@@ -231,7 +239,22 @@ namespace AnnaHub.Core.Adapters.OneBot11
             };
 
             var resp = await CallApiAsync(action, args, ct).ConfigureAwait(false);
-            string msgId = resp["data"]?["message_id"]?.ToString() ?? clientMsgId ?? Guid.NewGuid().ToString("N");
+            string? status = resp.Value<string>("status");
+            int? retcode = resp.Value<int?>("retcode");
+            if (string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase) || (retcode.HasValue && retcode.Value != 0))
+            {
+                string reason = resp.Value<string>("wording")
+                    ?? resp.Value<string>("msg")
+                    ?? resp.Value<string>("message")
+                    ?? $"status={status ?? "unknown"}";
+                throw new InvalidOperationException($"OneBot 11 {action} failed (retcode={retcode?.ToString() ?? "unknown"}): {reason}");
+            }
+
+            string? msgId = resp["data"] is JObject dataObj ? dataObj["message_id"]?.ToString() : null;
+            if (string.IsNullOrWhiteSpace(msgId))
+            {
+                throw new InvalidOperationException($"OneBot 11 {action} succeeded without returning a message_id.");
+            }
 
             return new HubMessageDto
             {
@@ -367,7 +390,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
             long earliestSeqNum = 0;
             string? earliestCursor = null;
 
-            var messages = resp["data"]?["messages"] as JArray ?? resp["data"] as JArray;
+            var messages = (resp["data"] as JObject)?["messages"] as JArray ?? resp["data"] as JArray;
             if (messages != null)
             {
                 foreach (var item in messages)
@@ -576,6 +599,50 @@ namespace AnnaHub.Core.Adapters.OneBot11
             }
 
             return result;
+        }
+
+        private async Task<string> ResolveOutgoingMediaFileAsync(HubSegmentDto seg, CancellationToken ct)
+        {
+            if (_mediaStore != null)
+            {
+                string? localId = null;
+                if (MediaProxyService.TryExtractLocalMediaId(seg.FileId, out var fromFileId))
+                {
+                    localId = fromFileId;
+                }
+                else if (MediaProxyService.TryExtractLocalMediaId(seg.Url, out var fromUrl))
+                {
+                    localId = fromUrl;
+                }
+                else if (!string.IsNullOrWhiteSpace(seg.FileId) && MediaProxyService.IsSafeMediaId(seg.FileId))
+                {
+                    localId = seg.FileId;
+                }
+
+                if (!string.IsNullOrEmpty(localId))
+                {
+                    var cached = await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
+                    if (cached != null && cached.Data.Length > 0)
+                    {
+                        return $"base64://{Convert.ToBase64String(cached.Data)}";
+                    }
+                }
+            }
+
+            string raw = !string.IsNullOrEmpty(seg.Url) ? seg.Url : (seg.FileId ?? string.Empty);
+            if (raw.StartsWith("base64://", StringComparison.OrdinalIgnoreCase))
+            {
+                return raw;
+            }
+            if (raw.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                int b64Idx = raw.IndexOf(";base64,", StringComparison.OrdinalIgnoreCase);
+                if (b64Idx >= 0)
+                {
+                    return $"base64://{raw.Substring(b64Idx + ";base64,".Length)}";
+                }
+            }
+            return raw;
         }
 
         private static bool IsHttpUrl(string? value)
@@ -924,7 +991,7 @@ namespace AnnaHub.Core.Adapters.OneBot11
                                 ["count"] = 1
                             };
                             var resp = await CallApiAsync("get_group_msg_history", args, timeoutCts.Token).ConfigureAwait(false);
-                            var messages = resp["data"]?["messages"] as JArray ?? resp["data"] as JArray;
+                            var messages = (resp["data"] as JObject)?["messages"] as JArray ?? resp["data"] as JArray;
                             if (messages == null || messages.Count == 0) return;
 
                             JObject? latestObj = null;

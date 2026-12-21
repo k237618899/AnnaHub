@@ -27,9 +27,11 @@ services:
       ANNAHUB_CLIENT_TOKEN: "${ANNAHUB_CLIENT_TOKEN:-}"
       ANNAHUB_ADAPTER_TOKEN: "${ANNAHUB_ADAPTER_TOKEN:-}"
       ANNAHUB_MEDIA_SECRET: "${ANNAHUB_MEDIA_SECRET:-}"
+      TELEGRAM_SESSION_PATH: "/data/telegram/telegram.session"
     volumes:
       - /root/.config/rclone:/root/.config/rclone
       - media_cache:/app/media-cache
+      - tg_data:/data/telegram
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,4 +55,5 @@ services:
 volumes:
   pgdata:
   wa_data:
+  tg_data:
   media_cache:

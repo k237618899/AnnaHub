@@ -134,66 +134,97 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Json(new { error = "Valid adapter token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                // Allow a small margin for multipart boundaries/headers, but refuse
-                // obviously oversized or unbounded multipart bodies before buffering.
-                const long multipartOverheadAllowance = 1024 * 1024;
-                if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > mediaService.MaxUploadBytes + multipartOverheadAllowance)
+                return await HandleUploadAsync(context, mediaService, mediaService.MaxUploadBytes).ConfigureAwait(false);
+            });
+
+            endpoints.MapPost("/media/client-upload", async (
+                HttpContext context,
+                MediaProxyService mediaService,
+                IConfiguration config) =>
+            {
+                if (!MediaAccessAuth.IsClientTokenConfigured(config))
                 {
-                    return Results.Json(new { error = "Upload exceeds the configured size limit" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+                    return Results.Json(new { error = "Client uploads are disabled: Hub:ClientToken / ANNAHUB_CLIENT_TOKEN is not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+                if (!MediaAccessAuth.HasValidClientAccess(context, config))
+                {
+                    return Results.Json(new { error = "Valid Hub client token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                try
-                {
-                    if (context.Request.HasFormContentType)
-                    {
-                        if (!context.Request.ContentLength.HasValue)
-                        {
-                            return Results.Json(new { error = "Multipart upload requires a Content-Length header" }, statusCode: StatusCodes.Status411LengthRequired);
-                        }
-
-                        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
-                        var file = form.Files.Count > 0 ? form.Files[0] : null;
-                        if (file == null)
-                        {
-                            return Results.BadRequest(new { error = "No file uploaded" });
-                        }
-
-                        string declaredMime = file.ContentType;
-                        if (MediaFileInspector.IsGenericBinaryMime(declaredMime))
-                        {
-                            string headerMime = context.Request.Headers["X-Mime-Type"].ToString();
-                            if (!string.IsNullOrWhiteSpace(headerMime)) declaredMime = headerMime;
-                        }
-
-                        await using var stream = file.OpenReadStream();
-                        var (mediaId, url) = await mediaService.SaveUploadAsync(stream, file.FileName, declaredMime, context.RequestAborted).ConfigureAwait(false);
-                        return Results.Ok(new { media_id = mediaId, url });
-                    }
-
-                    string? fileName = context.Request.Headers["X-File-Name"].ToString();
-                    var (id, mediaUrl) = await mediaService.SaveUploadAsync(
-                        context.Request.Body,
-                        string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName,
-                        context.Request.ContentType,
-                        context.RequestAborted).ConfigureAwait(false);
-
-                    return Results.Ok(new { media_id = id, url = mediaUrl });
-                }
-                catch (MediaValidationException ex)
-                {
-                    return Results.Json(new { error = ex.Message }, statusCode: ex.TooLarge ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
-                }
-                catch (InvalidDataException)
-                {
-                    return Results.BadRequest(new { error = "Malformed upload payload" });
-                }
-                catch (BadHttpRequestException)
-                {
-                    return Results.BadRequest(new { error = "Malformed upload request" });
-                }
+                return await HandleUploadAsync(context, mediaService, mediaService.MaxClientUploadBytes).ConfigureAwait(false);
             });
 
             return endpoints;
+        }
+
+        private static async Task<IResult> HandleUploadAsync(
+            HttpContext context,
+            MediaProxyService mediaService,
+            long maxBytes)
+        {
+            // Allow a small margin for multipart boundaries/headers, but refuse
+            // obviously oversized or unbounded multipart bodies before buffering.
+            const long multipartOverheadAllowance = 1024 * 1024;
+            if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > maxBytes + multipartOverheadAllowance)
+            {
+                return Results.Json(new { error = "Upload exceeds the configured size limit" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+            }
+
+            try
+            {
+                if (context.Request.HasFormContentType)
+                {
+                    if (!context.Request.ContentLength.HasValue)
+                    {
+                        return Results.Json(new { error = "Multipart upload requires a Content-Length header" }, statusCode: StatusCodes.Status411LengthRequired);
+                    }
+
+                    var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+                    var file = form.Files.Count > 0 ? form.Files[0] : null;
+                    if (file == null)
+                    {
+                        return Results.BadRequest(new { error = "No file uploaded" });
+                    }
+
+                    string declaredMime = file.ContentType;
+                    if (MediaFileInspector.IsGenericBinaryMime(declaredMime))
+                    {
+                        string headerMime = context.Request.Headers["X-Mime-Type"].ToString();
+                        if (!string.IsNullOrWhiteSpace(headerMime)) declaredMime = headerMime;
+                    }
+
+                    await using var stream = file.OpenReadStream();
+                    var (mediaId, url) = await mediaService.SaveUploadAsync(
+                        stream,
+                        file.FileName,
+                        declaredMime,
+                        context.RequestAborted,
+                        maxBytesOverride: maxBytes).ConfigureAwait(false);
+                    return Results.Ok(new { media_id = mediaId, url });
+                }
+
+                string? fileName = context.Request.Headers["X-File-Name"].ToString();
+                var (id, mediaUrl) = await mediaService.SaveUploadAsync(
+                    context.Request.Body,
+                    string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName,
+                    context.Request.ContentType,
+                    context.RequestAborted,
+                    maxBytesOverride: maxBytes).ConfigureAwait(false);
+
+                return Results.Ok(new { media_id = id, url = mediaUrl });
+            }
+            catch (MediaValidationException ex)
+            {
+                return Results.Json(new { error = ex.Message }, statusCode: ex.TooLarge ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
+            }
+            catch (InvalidDataException)
+            {
+                return Results.BadRequest(new { error = "Malformed upload payload" });
+            }
+            catch (BadHttpRequestException)
+            {
+                return Results.BadRequest(new { error = "Malformed upload request" });
+            }
         }
     }
 }

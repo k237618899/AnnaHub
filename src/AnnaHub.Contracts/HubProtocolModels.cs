@@ -12,6 +12,7 @@ namespace AnnaHub.Contracts
         public const string Teams = "teams";
         public const string WhatsApp = "whatsapp";
         public const string Line = "line";
+        public const string Telegram = "telegram";
     }
 
     public sealed class HubRequest

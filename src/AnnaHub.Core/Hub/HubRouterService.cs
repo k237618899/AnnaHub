@@ -14,6 +14,7 @@ namespace AnnaHub.Core.Hub
     public sealed class HubRouterService
     {
         public const long PendingEchoWindowMs = 600_000;
+        public const long PendingTextEchoWindowMs = 30_000;
 
         private sealed record PendingOutgoingSend(
             string Platform,
@@ -51,6 +52,28 @@ namespace AnnaHub.Core.Hub
             if (_adapters.TryRemove(platform, out var adapter))
             {
                 adapter.EventReceived -= OnAdapterEventReceived;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await BroadcastEventAsync(new HubEvent
+                        {
+                            Event = "platform.status",
+                            Platform = adapter.Platform,
+                            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                            Data = new JObject
+                            {
+                                ["platform"] = adapter.Platform,
+                                ["connected"] = false,
+                                ["status"] = "disconnected"
+                            }
+                        }).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[HubRouter] Failed broadcasting disconnect for '{adapter.Platform}': {ex}");
+                    }
+                });
                 return true;
             }
             return false;
@@ -250,7 +273,8 @@ namespace AnnaHub.Core.Hub
 
             bool isAdapterCursor = !string.IsNullOrWhiteSpace(cursor) &&
                 (cursor.StartsWith("seq:", StringComparison.OrdinalIgnoreCase) ||
-                 cursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase));
+                 cursor.StartsWith("id:", StringComparison.OrdinalIgnoreCase) ||
+                 cursor.StartsWith("tgid:", StringComparison.OrdinalIgnoreCase));
 
             HubPageResult<HubMessageDto> page;
             if (!isAdapterCursor)
@@ -598,7 +622,17 @@ namespace AnnaHub.Core.Hub
 
         private void OnAdapterEventReceived(object? sender, HubAdapterEvent e)
         {
-            _ = Task.Run(() => HandleAdapterEventAsync(e, CancellationToken.None));
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleAdapterEventAsync(e, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"[HubRouter] Failed handling adapter event '{e?.Event}' for '{e?.Platform}': {ex}");
+                }
+            });
         }
 
         public async Task HandleAdapterEventAsync(HubAdapterEvent e, CancellationToken ct = default)
@@ -722,25 +756,45 @@ namespace AnnaHub.Core.Hub
             {
                 PrunePendingLocked(nowMs);
 
-                for (int i = 0; i < _pendingSends.Count; i++)
+                if (!string.IsNullOrEmpty(clientMsgId))
                 {
-                    var p = _pendingSends[i];
-                    if (!string.Equals(p.Platform, incoming.Platform, StringComparison.OrdinalIgnoreCase) ||
-                        !string.Equals(p.ChatId, incoming.ChatId, StringComparison.Ordinal))
+                    for (int i = 0; i < _pendingSends.Count; i++)
                     {
-                        continue;
+                        var p = _pendingSends[i];
+                        if (!string.Equals(p.Platform, incoming.Platform, StringComparison.OrdinalIgnoreCase) ||
+                            !string.Equals(p.ChatId, incoming.ChatId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(p.ClientMsgId, clientMsgId, StringComparison.Ordinal) &&
+                            Math.Abs(nowMs - p.TimestampMs) <= PendingEchoWindowMs)
+                        {
+                            matched = p;
+                            _pendingSends.RemoveAt(i);
+                            return true;
+                        }
                     }
+                }
 
-                    bool clientIdMatch = !string.IsNullOrEmpty(clientMsgId) &&
-                                         string.Equals(p.ClientMsgId, clientMsgId, StringComparison.Ordinal);
-                    bool textMatch = string.Equals(p.NormalizedText, normalized, StringComparison.Ordinal) &&
-                                     Math.Abs(nowMs - p.TimestampMs) <= PendingEchoWindowMs;
-
-                    if (clientIdMatch || textMatch)
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    for (int i = 0; i < _pendingSends.Count; i++)
                     {
-                        matched = p;
-                        _pendingSends.RemoveAt(i);
-                        return true;
+                        var p = _pendingSends[i];
+                        if (!string.Equals(p.Platform, incoming.Platform, StringComparison.OrdinalIgnoreCase) ||
+                            !string.Equals(p.ChatId, incoming.ChatId, StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        if (string.Equals(p.NormalizedText, normalized, StringComparison.Ordinal) &&
+                            Math.Abs(nowMs - p.TimestampMs) <= PendingTextEchoWindowMs)
+                        {
+                            matched = p;
+                            _pendingSends.RemoveAt(i);
+                            return true;
+                        }
                     }
                 }
             }
@@ -768,7 +822,7 @@ namespace AnnaHub.Core.Hub
             return sb.ToString().Trim();
         }
 
-        private static string ResolvePlatform(string? platform, JObject p)
+        private string ResolvePlatform(string? platform, JObject p)
         {
             string? resolved = !string.IsNullOrWhiteSpace(platform) ? platform : p.Value<string>("platform");
             if (string.IsNullOrWhiteSpace(resolved) || resolved == HubPlatforms.All)
@@ -780,8 +834,7 @@ namespace AnnaHub.Core.Hub
                     if (colon > 0)
                     {
                         string prefix = chatId.Substring(0, colon).ToLowerInvariant();
-                        if (prefix == HubPlatforms.Qq || prefix == HubPlatforms.Teams ||
-                            prefix == HubPlatforms.WhatsApp || prefix == HubPlatforms.Line)
+                        if (_adapters.ContainsKey(prefix))
                         {
                             return prefix;
                         }

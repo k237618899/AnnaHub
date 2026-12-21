@@ -11,6 +11,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Contracts;
 using AnnaHub.Core.Hub;
+using AnnaHub.Core.Media;
 using AnnaHub.Core.Storage;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -58,6 +59,7 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly string _bridgeRoot;
         private readonly bool _useRclone;
         private readonly IHubRepository _repository;
+        private readonly IHubMediaStore? _mediaStore;
         private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
         private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _chatTitles = new(StringComparer.Ordinal);
@@ -68,11 +70,12 @@ namespace AnnaHub.Core.Adapters.Teams
         private CancellationTokenSource? _cts;
         private Task? _pollTask;
 
-        public TeamsHubAdapter(string bridgeRoot, bool useRclone, IHubRepository repository)
+        public TeamsHubAdapter(string bridgeRoot, bool useRclone, IHubRepository repository, IHubMediaStore? mediaStore = null)
         {
             _bridgeRoot = bridgeRoot ?? throw new ArgumentNullException(nameof(bridgeRoot));
             _useRclone = useRclone;
             _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+            _mediaStore = mediaStore;
         }
 
         public string Platform => HubPlatforms.Teams;
@@ -351,6 +354,38 @@ namespace AnnaHub.Core.Adapters.Teams
             var resolved = new List<HubSegmentDto>(segments.Count);
             foreach (var seg in segments)
             {
+                if (seg != null && seg.Type == "image" && _mediaStore != null)
+                {
+                    string? localId = null;
+                    if (MediaProxyService.TryExtractLocalMediaId(seg.FileId, out var fromFileId))
+                    {
+                        localId = fromFileId;
+                    }
+                    else if (MediaProxyService.TryExtractLocalMediaId(seg.Url, out var fromUrl))
+                    {
+                        localId = fromUrl;
+                    }
+                    else if (!string.IsNullOrWhiteSpace(seg.FileId) && MediaProxyService.IsSafeMediaId(seg.FileId))
+                    {
+                        localId = seg.FileId;
+                    }
+
+                    if (!string.IsNullOrEmpty(localId))
+                    {
+                        var cached = await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
+                        if (cached != null && cached.Data.Length > 0)
+                        {
+                            resolved.Add(new HubSegmentDto
+                            {
+                                Type = "image",
+                                Url = Convert.ToBase64String(cached.Data),
+                                MimeType = !string.IsNullOrWhiteSpace(cached.MimeType) ? cached.MimeType : (seg.MimeType ?? "image/png")
+                            });
+                            continue;
+                        }
+                    }
+                }
+
                 if (seg != null && seg.Type == "image" && !string.IsNullOrEmpty(seg.Url) &&
                     (seg.Url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                      seg.Url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))

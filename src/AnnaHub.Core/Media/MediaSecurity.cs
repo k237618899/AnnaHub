@@ -23,6 +23,8 @@ namespace AnnaHub.Core.Media
 
         public long MaxUploadBytes { get; set; } = 100L * 1024L * 1024L;
 
+        public long MaxClientUploadBytes { get; set; } = 25L * 1024L * 1024L;
+
         public IReadOnlyCollection<int>? AllowedPorts { get; set; } = new[] { 80, 443 };
 
         public static MediaProxyOptions FromEnvironment()
@@ -37,7 +39,8 @@ namespace AnnaHub.Core.Media
             return new MediaProxyOptions
             {
                 MaxDownloadBytes = ReadMb("ANNAHUB_MEDIA_MAX_PROXY_DOWNLOAD_MB", 256L * 1024L * 1024L),
-                MaxUploadBytes = ReadMb("ANNAHUB_MEDIA_MAX_UPLOAD_MB", 100L * 1024L * 1024L)
+                MaxUploadBytes = ReadMb("ANNAHUB_MEDIA_MAX_UPLOAD_MB", 100L * 1024L * 1024L),
+                MaxClientUploadBytes = ReadMb("ANNAHUB_MEDIA_MAX_CLIENT_UPLOAD_MB", 25L * 1024L * 1024L)
             };
         }
     }

@@ -42,7 +42,8 @@ namespace AnnaHub.Tests
                 Params = new JObject
                 {
                     ["chat_id"] = "teams:19:abc@unq.gbl.spaces",
-                    ["text"] = "Hello Teams!"
+                    ["text"] = "Hello Teams!",
+                    ["client_msg_id"] = "cid-10min"
                 }
             });
 
@@ -51,28 +52,212 @@ namespace AnnaHub.Tests
             Assert.Single(pageBefore.Items);
             Assert.Equal("teams:outbox:temp-1", pageBefore.Items[0].MessageId);
 
-            // Simulate delayed self-echo 5 minutes (300,000 ms) later with real platform message ID
+            // Simulate delayed self-echo 5 minutes (300,000 ms) later with matching client_msg_id
             await router.HandleAdapterEventAsync(new HubAdapterEvent
             {
                 Platform = HubPlatforms.Teams,
                 Event = "message.created",
                 Timestamp = t0 + 300_000,
-                Data = JToken.FromObject(new HubMessageDto
+                Data = JToken.FromObject(new
                 {
-                    Platform = HubPlatforms.Teams,
-                    ChatId = "teams:19:abc@unq.gbl.spaces",
-                    MessageId = "teams:real-msg-999",
-                    SenderId = "teams:self",
-                    SenderName = "Me",
-                    Timestamp = t0 + 300_000,
-                    IsOutgoing = true,
-                    Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "Hello Teams!" } }
+                    platform = HubPlatforms.Teams,
+                    chat_id = "teams:19:abc@unq.gbl.spaces",
+                    message_id = "teams:real-msg-999",
+                    client_msg_id = "cid-10min",
+                    sender_id = "teams:self",
+                    sender_name = "Me",
+                    timestamp = t0 + 300_000,
+                    is_outgoing = true,
+                    segments = new[] { new { type = "text", text = "Hello Teams!" } }
                 })
             });
 
             var pageAfter = await repo.ListMessagesAsync(HubPlatforms.Teams, "teams:19:abc@unq.gbl.spaces", null, 50);
             Assert.Single(pageAfter.Items);
             Assert.Equal("teams:real-msg-999", pageAfter.Items[0].MessageId);
+        }
+
+        [Fact]
+        public async Task DuplicateTextEcho_Within30sMatches_Outside30sDoesNotCollide()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter();
+            router.RegisterAdapter(adapter);
+
+            long t0 = 1_700_000_000_000;
+            adapter.NextSentMessage = new HubMessageDto
+            {
+                Platform = HubPlatforms.Teams,
+                ChatId = "teams:chat-win",
+                MessageId = "teams:tmp-1",
+                SenderId = "teams:self",
+                SenderName = "Me",
+                Timestamp = t0,
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "ping" } }
+            };
+
+            await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "r1",
+                Action = "messages.send",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject { ["chat_id"] = "teams:chat-win", ["text"] = "ping" }
+            });
+
+            // 60s later (> 30s text window), without client_msg_id -> should NOT collapse
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Teams,
+                Event = "message.created",
+                Timestamp = t0 + 60_000,
+                Data = JToken.FromObject(new HubMessageDto
+                {
+                    Platform = HubPlatforms.Teams,
+                    ChatId = "teams:chat-win",
+                    MessageId = "teams:real-late",
+                    SenderId = "teams:self",
+                    SenderName = "Me",
+                    Timestamp = t0 + 60_000,
+                    IsOutgoing = true,
+                    Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "ping" } }
+                })
+            });
+
+            var pageLate = await repo.ListMessagesAsync(HubPlatforms.Teams, "teams:chat-win", null, 50);
+            Assert.Equal(2, pageLate.Items.Count);
+
+            // Send another "ping" and echo within 10s -> SHOULD collapse
+            adapter.NextSentMessage = new HubMessageDto
+            {
+                Platform = HubPlatforms.Teams,
+                ChatId = "teams:chat-win",
+                MessageId = "teams:tmp-2",
+                SenderId = "teams:self",
+                SenderName = "Me",
+                Timestamp = t0 + 100_000,
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "ping" } }
+            };
+            await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "r2",
+                Action = "messages.send",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject { ["chat_id"] = "teams:chat-win", ["text"] = "ping" }
+            });
+
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Teams,
+                Event = "message.created",
+                Timestamp = t0 + 110_000,
+                Data = JToken.FromObject(new HubMessageDto
+                {
+                    Platform = HubPlatforms.Teams,
+                    ChatId = "teams:chat-win",
+                    MessageId = "teams:real-fast",
+                    SenderId = "teams:self",
+                    SenderName = "Me",
+                    Timestamp = t0 + 110_000,
+                    IsOutgoing = true,
+                    Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "ping" } }
+                })
+            });
+
+            var pageFast = await repo.ListMessagesAsync(HubPlatforms.Teams, "teams:chat-win", null, 50);
+            Assert.Equal(3, pageFast.Items.Count);
+            Assert.Contains(pageFast.Items, m => m.MessageId == "teams:real-fast");
+            Assert.DoesNotContain(pageFast.Items, m => m.MessageId == "teams:tmp-2");
+        }
+
+        [Fact]
+        public async Task EmptyTextEcho_DoesNotCollideOnTextMatch()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter();
+            router.RegisterAdapter(adapter);
+
+            long t0 = 1_700_000_000_000;
+            adapter.NextSentMessage = new HubMessageDto
+            {
+                Platform = HubPlatforms.Teams,
+                ChatId = "teams:chat-img",
+                MessageId = "teams:img-tmp-1",
+                SenderId = "teams:self",
+                SenderName = "Me",
+                Timestamp = t0,
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto> { new() { Type = "image", Url = "https://example.com/a.png" } }
+            };
+
+            await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "r-img",
+                Action = "messages.send",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject
+                {
+                    ["chat_id"] = "teams:chat-img",
+                    ["segments"] = new JArray { new JObject { ["type"] = "image", ["url"] = "https://example.com/a.png" } }
+                }
+            });
+
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Teams,
+                Event = "message.created",
+                Timestamp = t0 + 1_000,
+                Data = JToken.FromObject(new HubMessageDto
+                {
+                    Platform = HubPlatforms.Teams,
+                    ChatId = "teams:chat-img",
+                    MessageId = "teams:img-other-2",
+                    SenderId = "teams:self",
+                    SenderName = "Me",
+                    Timestamp = t0 + 1_000,
+                    IsOutgoing = true,
+                    Segments = new List<HubSegmentDto> { new() { Type = "image", Url = "https://example.com/b.png" } }
+                })
+            });
+
+            var page = await repo.ListMessagesAsync(HubPlatforms.Teams, "teams:chat-img", null, 50);
+            Assert.Equal(2, page.Items.Count);
+        }
+
+        [Fact]
+        public async Task ResolvePlatform_DynamicallyMatchesRegisteredTelegramAdapter()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var tg = new FakePlatformAdapter(HubPlatforms.Telegram);
+            router.RegisterAdapter(tg);
+
+            var resp = await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "tg-1",
+                Action = "messages.history",
+                Platform = HubPlatforms.All,
+                Params = new JObject { ["chat_id"] = "telegram:123456", ["limit"] = 10 }
+            });
+
+            Assert.True(resp.Ok);
+
+            var disconnected = new TaskCompletionSource<HubEvent>(TaskCreationOptions.RunContinuationsAsynchronously);
+            router.RegisterClient((evt, _) =>
+            {
+                if (evt.Event == "platform.status" && evt.Platform == HubPlatforms.Telegram)
+                {
+                    disconnected.TrySetResult(evt);
+                }
+                return Task.CompletedTask;
+            });
+
+            Assert.True(router.UnregisterAdapter(HubPlatforms.Telegram));
+            var statusEvt = await disconnected.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(statusEvt.Data?["connected"]?.Value<bool>() ?? true);
         }
 
         [Fact]
@@ -259,8 +444,13 @@ namespace AnnaHub.Tests
 
         private sealed class FakePlatformAdapter : IPlatformAdapter
         {
-            public string Platform => HubPlatforms.Teams;
-            public string DisplayName => "Fake Teams";
+            public FakePlatformAdapter(string platform = HubPlatforms.Teams)
+            {
+                Platform = platform;
+            }
+
+            public string Platform { get; }
+            public string DisplayName => $"Fake {Platform}";
             public string? SelfId => "teams:self";
             public string? SelfDisplayName => "Me";
             public HubCapabilities Capabilities { get; } = new();

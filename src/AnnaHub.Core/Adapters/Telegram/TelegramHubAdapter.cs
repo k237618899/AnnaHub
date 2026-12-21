@@ -1,0 +1,1636 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using AnnaHub.Contracts;
+using AnnaHub.Core.Hub;
+using AnnaHub.Core.Media;
+using AnnaHub.Core.Storage;
+using Newtonsoft.Json.Linq;
+using QRCoder;
+using TL;
+
+namespace AnnaHub.Core.Adapters.Telegram
+{
+    public sealed class TelegramAdapterConfig
+    {
+        public int ApiId { get; set; }
+        public string ApiHash { get; set; } = string.Empty;
+        public string? SessionPath { get; set; }
+        public string AuthMode { get; set; } = "qr";
+        public string? PhoneNumber { get; set; }
+
+        public static TelegramAdapterConfig Parse(string configJson)
+        {
+            using var doc = JsonDocument.Parse(string.IsNullOrWhiteSpace(configJson) ? "{}" : configJson);
+            var root = doc.RootElement;
+
+            int apiId = 0;
+            if (root.TryGetProperty("apiId", out var apiIdProp))
+            {
+                if (apiIdProp.ValueKind == JsonValueKind.Number && apiIdProp.TryGetInt32(out int num))
+                {
+                    apiId = num;
+                }
+                else if (apiIdProp.ValueKind == JsonValueKind.String && int.TryParse(apiIdProp.GetString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+                {
+                    apiId = parsed;
+                }
+            }
+
+            string apiHash = root.TryGetProperty("apiHash", out var hashProp) && hashProp.ValueKind == JsonValueKind.String
+                ? hashProp.GetString() ?? string.Empty
+                : string.Empty;
+
+            string? sessionPath = root.TryGetProperty("sessionPath", out var spProp) && spProp.ValueKind == JsonValueKind.String
+                ? spProp.GetString()
+                : null;
+
+            string authMode = root.TryGetProperty("authMode", out var modeProp) && modeProp.ValueKind == JsonValueKind.String
+                ? (modeProp.GetString() ?? "qr").Trim().ToLowerInvariant()
+                : "qr";
+            if (authMode != "phone") authMode = "qr";
+
+            string? phoneNumber = root.TryGetProperty("phoneNumber", out var phoneProp) && phoneProp.ValueKind == JsonValueKind.String
+                ? phoneProp.GetString()
+                : null;
+
+            return new TelegramAdapterConfig
+            {
+                ApiId = apiId,
+                ApiHash = apiHash.Trim(),
+                SessionPath = string.IsNullOrWhiteSpace(sessionPath) ? null : sessionPath.Trim(),
+                AuthMode = authMode,
+                PhoneNumber = string.IsNullOrWhiteSpace(phoneNumber) ? null : phoneNumber.Trim()
+            };
+        }
+    }
+
+    public sealed class TelegramHubAdapter : IPlatformAdapter, IInteractiveAuthAdapter, IDisposable
+    {
+        public const long MaxAutoDownloadBytes = 25L * 1024L * 1024L;
+        public const string DefaultDockerSessionDir = "/data/telegram";
+        public const string DefaultSessionFileName = "telegram.session";
+
+        private static int _loggerConfigured;
+
+        private sealed record TelegramMediaRef(
+            Photo? Photo,
+            Document? Document,
+            string FileName,
+            string MimeType);
+
+        private readonly TelegramAdapterConfig _config;
+        private readonly string _sessionPath;
+        private readonly IHubRepository _repository;
+        private readonly IHubMediaStore? _mediaStore;
+        private readonly MediaProxyService? _mediaProxy;
+
+        private readonly ConcurrentDictionary<long, User> _users = new();
+        private readonly ConcurrentDictionary<long, ChatBase> _chats = new();
+        private readonly ConcurrentDictionary<string, TelegramMediaRef> _mediaRefs = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _cachedMediaUrls = new(StringComparer.Ordinal);
+
+        private readonly object _authLock = new();
+        private TaskCompletionSource<string>? _pendingPasswordTcs;
+        private TaskCompletionSource<string>? _pendingCodeTcs;
+        private string? _queuedPassword;
+        private string? _queuedCode;
+
+        private WTelegram.Client? _client;
+        private CancellationTokenSource? _cts;
+        private Task? _authTask;
+        private volatile bool _requiresTwoFactorPassword;
+        private volatile string? _authPrompt;
+        private volatile string? _qrCodeData;
+        private AdapterStatus _status = AdapterStatus.Disconnected;
+
+        public TelegramHubAdapter(
+            TelegramAdapterConfig config,
+            IHubRepository repository,
+            IHubMediaStore? mediaStore = null,
+            MediaProxyService? mediaProxy = null)
+        {
+            _config = config ?? throw new ArgumentNullException(nameof(config));
+            _repository = repository ?? throw new ArgumentNullException(nameof(repository));
+            _mediaStore = mediaStore;
+            _mediaProxy = mediaProxy ?? mediaStore as MediaProxyService;
+            _sessionPath = ResolveSessionPath(config.SessionPath);
+
+            EnsureSafeWTelegramLogger();
+        }
+
+        public string Platform => HubPlatforms.Telegram;
+        public string DisplayName => "Telegram";
+        public string? SelfId { get; private set; }
+        public string? SelfDisplayName { get; private set; }
+        public AdapterStatus Status => _status;
+        public string? QrCodeData => _qrCodeData;
+        public bool RequiresTwoFactorPassword => _requiresTwoFactorPassword;
+        public string? AuthPrompt => _authPrompt;
+        public string SessionPath => _sessionPath;
+
+        public HubCapabilities Capabilities { get; } = new()
+        {
+            SupportsGroups = true,
+            SupportsThreads = false,
+            SupportsReactions = false,
+            SupportsRecall = true,
+            SupportsTyping = false,
+            SupportsReadReceipts = true,
+            SupportsMediaUpload = true
+        };
+
+        public event EventHandler<HubAdapterEvent>? EventReceived;
+
+        public static string GenerateQrDataUri(string payload, int pixelsPerModule = 8)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(payload);
+            using var generator = new QRCodeGenerator();
+            using var data = generator.CreateQrCode(payload, QRCodeGenerator.ECCLevel.Q);
+            var png = new PngByteQRCode(data);
+            byte[] bytes = png.GetGraphic(pixelsPerModule);
+            return "data:image/png;base64," + Convert.ToBase64String(bytes);
+        }
+
+        public static string FormatUserChatId(long userId) => $"telegram:user:{userId}";
+        public static string FormatGroupChatId(long chatId) => $"telegram:chat:{chatId}";
+        public static string FormatChannelChatId(long channelId) => $"telegram:channel:{channelId}";
+        public static string FormatMessageId(int messageId) => $"telegram:{messageId}";
+
+        public static bool TryParseChatId(string chatId, out string kind, out long id)
+        {
+            kind = string.Empty;
+            id = 0;
+            if (string.IsNullOrWhiteSpace(chatId)) return false;
+
+            string trimmed = chatId.Trim();
+            if (trimmed.StartsWith("telegram:", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = trimmed.Substring("telegram:".Length);
+                int sep = rest.IndexOf(':');
+                if (sep > 0)
+                {
+                    string rawKind = rest.Substring(0, sep).Trim().ToLowerInvariant();
+                    string rawId = rest.Substring(sep + 1).Trim();
+                    if ((rawKind is "user" or "chat" or "channel") &&
+                        long.TryParse(rawId, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                    {
+                        kind = rawKind;
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (long.TryParse(rest.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+                {
+                    kind = "user";
+                    return true;
+                }
+                return false;
+            }
+
+            if (long.TryParse(trimmed, NumberStyles.Integer, CultureInfo.InvariantCulture, out id))
+            {
+                kind = "user";
+                return true;
+            }
+
+            return false;
+        }
+
+        public static bool TryParseMessageId(string? messageId, out int tgMessageId)
+        {
+            tgMessageId = 0;
+            if (string.IsNullOrWhiteSpace(messageId)) return false;
+
+            string raw = messageId.Trim();
+            if (raw.StartsWith("tgid:", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = raw.Substring("tgid:".Length);
+            }
+            else if (raw.StartsWith("telegram:msg:", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = raw.Substring("telegram:msg:".Length);
+            }
+            else if (raw.StartsWith("telegram:", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = raw.Substring("telegram:".Length);
+            }
+            else if (raw.StartsWith("id:", StringComparison.OrdinalIgnoreCase))
+            {
+                raw = raw.Substring("id:".Length);
+            }
+
+            int lastColon = raw.LastIndexOf(':');
+            if (lastColon >= 0 && lastColon + 1 < raw.Length)
+            {
+                raw = raw.Substring(lastColon + 1);
+            }
+
+            return int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out tgMessageId) && tgMessageId > 0;
+        }
+
+        public static int ParseHistoryCursor(string? cursor)
+        {
+            if (string.IsNullOrWhiteSpace(cursor)) return 0;
+            return TryParseMessageId(cursor, out int id) ? id : 0;
+        }
+
+        public static string ResolveSessionPath(string? configuredPath)
+        {
+            if (!string.IsNullOrWhiteSpace(configuredPath))
+            {
+                return configuredPath.Trim();
+            }
+
+            string? envPath = Environment.GetEnvironmentVariable("TELEGRAM_SESSION_PATH");
+            if (!string.IsNullOrWhiteSpace(envPath))
+            {
+                return envPath.Trim();
+            }
+
+            if (IsDirectoryExistingAndWritable(DefaultDockerSessionDir))
+            {
+                return Path.Combine(DefaultDockerSessionDir, DefaultSessionFileName);
+            }
+
+            return Path.Combine(Directory.GetCurrentDirectory(), "media-cache", ".telegram", DefaultSessionFileName);
+        }
+
+        public void SubmitTwoFactorPassword(string password)
+        {
+            if (string.IsNullOrEmpty(password)) return;
+
+            TaskCompletionSource<string>? tcs;
+            lock (_authLock)
+            {
+                tcs = _pendingPasswordTcs;
+                if (tcs == null || tcs.Task.IsCompleted)
+                {
+                    _queuedPassword = password;
+                    return;
+                }
+            }
+
+            tcs.TrySetResult(password);
+        }
+
+        public void SubmitVerificationCode(string code)
+        {
+            if (string.IsNullOrWhiteSpace(code)) return;
+            string trimmed = code.Trim();
+
+            TaskCompletionSource<string>? tcs;
+            lock (_authLock)
+            {
+                tcs = _pendingCodeTcs;
+                if (tcs == null || tcs.Task.IsCompleted)
+                {
+                    _queuedCode = trimmed;
+                    return;
+                }
+            }
+
+            tcs.TrySetResult(trimmed);
+        }
+
+        public Task StartAsync(CancellationToken ct = default)
+        {
+            if (_status is AdapterStatus.Connected or AdapterStatus.Connecting)
+            {
+                return Task.CompletedTask;
+            }
+
+            if (_config.ApiId <= 0 || string.IsNullOrWhiteSpace(_config.ApiHash))
+            {
+                _status = AdapterStatus.Error;
+                _authPrompt = "Telegram apiId and apiHash are required.";
+                EmitStatus();
+                return Task.CompletedTask;
+            }
+
+            _status = AdapterStatus.Connecting;
+            _qrCodeData = null;
+            _requiresTwoFactorPassword = false;
+            _authPrompt = "Connecting to Telegram...";
+            EmitStatus();
+
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var runToken = _cts.Token;
+            _authTask = Task.Run(() => RunClientLoopAsync(runToken), runToken);
+            return Task.CompletedTask;
+        }
+
+        public async Task StopAsync(CancellationToken ct = default)
+        {
+            var cts = _cts;
+            _cts = null;
+            try
+            {
+                cts?.Cancel();
+            }
+            catch
+            {
+            }
+
+            CancelPendingAuthPrompts();
+
+            var authTask = _authTask;
+            _authTask = null;
+            if (authTask != null)
+            {
+                try
+                {
+                    using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    waitCts.CancelAfter(TimeSpan.FromSeconds(5));
+                    await authTask.WaitAsync(waitCts.Token).ConfigureAwait(false);
+                }
+                catch
+                {
+                }
+            }
+
+            var client = Interlocked.Exchange(ref _client, null);
+            if (client != null)
+            {
+                try
+                {
+                    client.OnUpdates -= OnUpdatesAsync;
+                    client.OnOther -= OnOtherAsync;
+                    client.Dispose();
+                }
+                catch
+                {
+                }
+            }
+
+            cts?.Dispose();
+
+            _qrCodeData = null;
+            _requiresTwoFactorPassword = false;
+            _authPrompt = null;
+            _status = AdapterStatus.Disconnected;
+            EmitStatus();
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                _cts?.Cancel();
+            }
+            catch
+            {
+            }
+            CancelPendingAuthPrompts();
+            var client = Interlocked.Exchange(ref _client, null);
+            client?.Dispose();
+            _cts?.Dispose();
+            _cts = null;
+        }
+
+        private async Task RunClientLoopAsync(CancellationToken ct)
+        {
+            WTelegram.Client? client = null;
+            try
+            {
+                string? sessionDir = Path.GetDirectoryName(_sessionPath);
+                if (!string.IsNullOrWhiteSpace(sessionDir))
+                {
+                    Directory.CreateDirectory(sessionDir);
+                }
+
+                client = new WTelegram.Client(ConfigCallback);
+                client.OnUpdates += OnUpdatesAsync;
+                client.OnOther += OnOtherAsync;
+                _client = client;
+
+                await client.ConnectAsync().ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+
+                User? user = null;
+
+                if (_config.AuthMode == "phone" && !string.IsNullOrWhiteSpace(_config.PhoneNumber))
+                {
+                    user = await LoginWithPhoneAsync(client, _config.PhoneNumber!, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    user = await TryResumeExistingSessionAsync(client, ct).ConfigureAwait(false);
+                    if (user == null)
+                    {
+                        user = await LoginWithQrAnd2FaAsync(client, ct).ConfigureAwait(false);
+                    }
+                }
+
+                if (user == null)
+                {
+                    throw new InvalidOperationException("Telegram login did not return an authorized user.");
+                }
+
+                _users[user.id] = user;
+                SelfId = FormatUserChatId(user.id);
+                SelfDisplayName = BuildUserDisplayName(user);
+                _qrCodeData = null;
+                _requiresTwoFactorPassword = false;
+                _authPrompt = null;
+                _status = AdapterStatus.Connected;
+                EmitStatus();
+
+                try
+                {
+                    await SyncDirectoryAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                }
+                catch
+                {
+                    // Best-effort initial directory sync
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Clean shutdown
+            }
+            catch (Exception ex)
+            {
+                _qrCodeData = null;
+                _requiresTwoFactorPassword = false;
+                _authPrompt = SanitizeErrorMessage(ex);
+                _status = AdapterStatus.Error;
+                EmitStatus();
+            }
+            finally
+            {
+                if (ct.IsCancellationRequested && client != null && ReferenceEquals(_client, client))
+                {
+                    Interlocked.CompareExchange(ref _client, null, client);
+                    try
+                    {
+                        client.OnUpdates -= OnUpdatesAsync;
+                        client.OnOther -= OnOtherAsync;
+                        client.Dispose();
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+        }
+
+        private async Task<User?> TryResumeExistingSessionAsync(WTelegram.Client client, CancellationToken ct)
+        {
+            if (client.User != null)
+            {
+                return client.User;
+            }
+
+            if (!File.Exists(_sessionPath))
+            {
+                return null;
+            }
+
+            try
+            {
+                if (new FileInfo(_sessionPath).Length == 0)
+                {
+                    return null;
+                }
+
+                string? needed = await client.Login(null).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (needed == null && client.User != null)
+                {
+                    return client.User;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                // Session cannot be resumed; fall through to QR login.
+            }
+
+            return null;
+        }
+
+        private async Task<User> LoginWithPhoneAsync(WTelegram.Client client, string phoneNumber, CancellationToken ct)
+        {
+            string? needed = await client.Login(phoneNumber).ConfigureAwait(false);
+            while (needed != null)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.Equals(needed, "verification_code", StringComparison.OrdinalIgnoreCase))
+                {
+                    _qrCodeData = null;
+                    _requiresTwoFactorPassword = false;
+                    _authPrompt = "Enter the verification code sent to your Telegram app.";
+                    _status = AdapterStatus.QrRequired;
+                    EmitStatus();
+
+                    string code = await WaitForVerificationCodeAsync(ct).ConfigureAwait(false);
+                    needed = await client.Login(code).ConfigureAwait(false);
+                }
+                else if (string.Equals(needed, "password", StringComparison.OrdinalIgnoreCase))
+                {
+                    _qrCodeData = null;
+                    _requiresTwoFactorPassword = true;
+                    _authPrompt = "Enter your Telegram Two-Step Verification (2FA) password.";
+                    _status = AdapterStatus.QrRequired;
+                    EmitStatus();
+
+                    string password = await WaitForPasswordAsync(ct).ConfigureAwait(false);
+                    needed = await client.Login(password).ConfigureAwait(false);
+                }
+                else
+                {
+                    throw new InvalidOperationException($"Unsupported Telegram login step: {needed}");
+                }
+            }
+
+            if (client.User == null)
+            {
+                throw new InvalidOperationException("Telegram phone login completed without user profile.");
+            }
+
+            return client.User;
+        }
+
+        private async Task<User> LoginWithQrAnd2FaAsync(WTelegram.Client client, CancellationToken ct)
+        {
+            try
+            {
+                return await client.LoginWithQRCode(
+                    qrDisplay: (loginUrl, expirationUtc) =>
+                    {
+                        try
+                        {
+                            _qrCodeData = GenerateQrDataUri(loginUrl);
+                            _requiresTwoFactorPassword = false;
+                            _authPrompt = $"Scan with Telegram app (expires {expirationUtc:HH:mm:ss} UTC)";
+                            _status = AdapterStatus.QrRequired;
+                            EmitStatus();
+                        }
+                        catch (Exception ex)
+                        {
+                            _authPrompt = SanitizeErrorMessage(ex);
+                            _status = AdapterStatus.Error;
+                            EmitStatus();
+                        }
+                    },
+                    except_ids: null,
+                    logoutFirst: false,
+                    ct: ct).ConfigureAwait(false);
+            }
+            catch (RpcException ex) when (string.Equals(ex.Message, "SESSION_PASSWORD_NEEDED", StringComparison.OrdinalIgnoreCase))
+            {
+                return await CompleteTwoFactorAsync(client, ct).ConfigureAwait(false);
+            }
+        }
+
+        private async Task<User> CompleteTwoFactorAsync(WTelegram.Client client, CancellationToken ct)
+        {
+            string? prefixError = null;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                var passwordInfo = await client.Account_GetPassword().ConfigureAwait(false);
+
+                string hintPart = !string.IsNullOrWhiteSpace(passwordInfo.hint)
+                    ? $" (hint: {passwordInfo.hint})"
+                    : string.Empty;
+
+                _qrCodeData = null;
+                _requiresTwoFactorPassword = true;
+                _authPrompt = prefixError != null
+                    ? $"{prefixError} Enter your Telegram 2FA password{hintPart}."
+                    : $"Enter your Telegram Two-Step Verification (2FA) password{hintPart}.";
+                _status = AdapterStatus.QrRequired;
+                EmitStatus();
+
+                string password = await WaitForPasswordAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    var srp = await WTelegram.Client.InputCheckPassword(passwordInfo, password).ConfigureAwait(false);
+                    var auth = await client.Auth_CheckPassword(srp).ConfigureAwait(false);
+                    return client.LoginAlreadyDone(auth);
+                }
+                catch (RpcException ex) when (ex.Message.StartsWith("PASSWORD_HASH_INVALID", StringComparison.OrdinalIgnoreCase))
+                {
+                    prefixError = "Incorrect 2FA password.";
+                }
+            }
+        }
+
+        private Task<string> WaitForPasswordAsync(CancellationToken ct)
+        {
+            lock (_authLock)
+            {
+                if (!string.IsNullOrEmpty(_queuedPassword))
+                {
+                    string pwd = _queuedPassword;
+                    _queuedPassword = null;
+                    return Task.FromResult(pwd);
+                }
+
+                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingPasswordTcs = tcs;
+                var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+                return tcs.Task.ContinueWith(t =>
+                {
+                    reg.Dispose();
+                    return t.GetAwaiter().GetResult();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+
+        private Task<string> WaitForVerificationCodeAsync(CancellationToken ct)
+        {
+            lock (_authLock)
+            {
+                if (!string.IsNullOrEmpty(_queuedCode))
+                {
+                    string code = _queuedCode;
+                    _queuedCode = null;
+                    return Task.FromResult(code);
+                }
+
+                var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pendingCodeTcs = tcs;
+                var reg = ct.Register(() => tcs.TrySetCanceled(ct));
+                return tcs.Task.ContinueWith(t =>
+                {
+                    reg.Dispose();
+                    return t.GetAwaiter().GetResult();
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+
+        private void CancelPendingAuthPrompts()
+        {
+            TaskCompletionSource<string>? pwdTcs;
+            TaskCompletionSource<string>? codeTcs;
+            lock (_authLock)
+            {
+                pwdTcs = _pendingPasswordTcs;
+                codeTcs = _pendingCodeTcs;
+                _pendingPasswordTcs = null;
+                _pendingCodeTcs = null;
+                _queuedPassword = null;
+                _queuedCode = null;
+            }
+
+            pwdTcs?.TrySetCanceled();
+            codeTcs?.TrySetCanceled();
+        }
+
+        private string? ConfigCallback(string what) => what switch
+        {
+            "api_id" => _config.ApiId.ToString(CultureInfo.InvariantCulture),
+            "api_hash" => _config.ApiHash,
+            "session_pathname" => _sessionPath,
+            "phone_number" => _config.AuthMode == "phone" ? _config.PhoneNumber : null,
+            // Interactive secrets are always awaited asynchronously, never blocked here.
+            "verification_code" => null,
+            "password" => null,
+            "first_name" => null,
+            "last_name" => null,
+            _ => null
+        };
+
+        private Task OnOtherAsync(IObject arg)
+        {
+            return Task.CompletedTask;
+        }
+
+        private async Task OnUpdatesAsync(UpdatesBase updates)
+        {
+            if (updates == null) return;
+            try
+            {
+                updates.CollectUsersChats(_users, _chats);
+            }
+            catch
+            {
+            }
+
+            if (updates is UpdateShortMessage usm)
+            {
+                bool isOut = usm.flags.HasFlag(UpdateShortMessage.Flags.out_);
+                string chatId = FormatUserChatId(usm.user_id);
+                string senderId = isOut ? (SelfId ?? FormatUserChatId(_client?.UserId ?? 0)) : FormatUserChatId(usm.user_id);
+                string senderName = ResolveSenderName(isOut ? (_client?.UserId ?? 0) : usm.user_id, senderId);
+                var dto = new HubMessageDto
+                {
+                    Platform = Platform,
+                    ChatId = chatId,
+                    MessageId = FormatMessageId(usm.id),
+                    SenderId = senderId,
+                    SenderName = senderName,
+                    Timestamp = ToUnixMs(usm.date),
+                    ReplyToMessageId = usm.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty,
+                    IsOutgoing = isOut,
+                    Segments = new List<HubSegmentDto> { new() { Type = "text", Text = usm.message ?? string.Empty } }
+                };
+                EmitMessageEvent("message.created", dto);
+                return;
+            }
+
+            if (updates is UpdateShortChatMessage uscm)
+            {
+                bool isOut = uscm.flags.HasFlag(UpdateShortChatMessage.Flags.out_);
+                string chatId = FormatGroupChatId(uscm.chat_id);
+                string senderId = FormatUserChatId(uscm.from_id);
+                var dto = new HubMessageDto
+                {
+                    Platform = Platform,
+                    ChatId = chatId,
+                    MessageId = FormatMessageId(uscm.id),
+                    SenderId = senderId,
+                    SenderName = ResolveSenderName(uscm.from_id, senderId),
+                    Timestamp = ToUnixMs(uscm.date),
+                    ReplyToMessageId = uscm.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty,
+                    IsOutgoing = isOut,
+                    Segments = new List<HubSegmentDto> { new() { Type = "text", Text = uscm.message ?? string.Empty } }
+                };
+                EmitMessageEvent("message.created", dto);
+                return;
+            }
+
+            foreach (var update in updates.UpdateList)
+            {
+                try
+                {
+                    switch (update)
+                    {
+                        case UpdateNewMessage unm when unm.message is Message msg:
+                        {
+                            var dto = await MapMessageAsync(msg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
+                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            break;
+                        }
+                        case UpdateNewChannelMessage uncm when uncm.message is Message cmsg:
+                        {
+                            var dto = await MapMessageAsync(cmsg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
+                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            break;
+                        }
+                        case UpdateEditMessage uem when uem.message is Message emsg:
+                        {
+                            var dto = await MapMessageAsync(emsg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
+                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            break;
+                        }
+                        case UpdateEditChannelMessage uecm when uecm.message is Message ecmsg:
+                        {
+                            var dto = await MapMessageAsync(ecmsg, emitMediaDownload: true, CancellationToken.None).ConfigureAwait(false);
+                            if (dto != null) EmitMessageEvent("message.created", dto);
+                            break;
+                        }
+                        case UpdateDeleteMessages udm when udm.messages != null:
+                        {
+                            foreach (int mid in udm.messages)
+                            {
+                                EventReceived?.Invoke(this, new HubAdapterEvent
+                                {
+                                    Platform = Platform,
+                                    Event = "message.recalled",
+                                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                    Data = new JObject
+                                    {
+                                        ["message_id"] = FormatMessageId(mid)
+                                    }
+                                });
+                            }
+                            break;
+                        }
+                        case UpdateDeleteChannelMessages udcm when udcm.messages != null:
+                        {
+                            string channelChatId = FormatChannelChatId(udcm.channel_id);
+                            foreach (int mid in udcm.messages)
+                            {
+                                EventReceived?.Invoke(this, new HubAdapterEvent
+                                {
+                                    Platform = Platform,
+                                    Event = "message.recalled",
+                                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                                    Data = new JObject
+                                    {
+                                        ["chat_id"] = channelChatId,
+                                        ["message_id"] = FormatMessageId(mid)
+                                    }
+                                });
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    // Never allow one malformed update to break the update stream
+                }
+            }
+        }
+
+        public async Task SyncDirectoryAsync(CancellationToken ct = default)
+        {
+            var client = RequireConnectedClient();
+            var dialogs = await client.Messages_GetAllDialogs().ConfigureAwait(false);
+            dialogs.CollectUsersChats(_users, _chats);
+
+            var msgById = new Dictionary<string, MessageBase>(StringComparer.Ordinal);
+            if (dialogs.messages != null)
+            {
+                foreach (var m in dialogs.messages)
+                {
+                    if (m == null) continue;
+                    string key = $"{PeerToChatId(m.Peer)}#{m.ID}";
+                    msgById[key] = m;
+                }
+            }
+
+            var contacts = new List<HubContactDto>();
+            var groups = new List<HubGroupDto>();
+
+            foreach (var dBase in dialogs.dialogs ?? Array.Empty<DialogBase>())
+            {
+                if (dBase is not Dialog d || d.peer == null) continue;
+                string chatId = PeerToChatId(d.peer);
+                if (string.IsNullOrEmpty(chatId)) continue;
+
+                string chatType = "private";
+                string title = chatId;
+                if (d.peer is PeerUser pu && _users.TryGetValue(pu.user_id, out var u))
+                {
+                    title = BuildUserDisplayName(u);
+                    chatType = "private";
+                }
+                else if (d.peer is PeerChat pc && _chats.TryGetValue(pc.chat_id, out var c))
+                {
+                    title = c.Title ?? chatId;
+                    chatType = "group";
+                }
+                else if (d.peer is PeerChannel pch && _chats.TryGetValue(pch.channel_id, out var ch))
+                {
+                    title = ch.Title ?? chatId;
+                    chatType = ch is Channel chan && chan.flags.HasFlag(Channel.Flags.broadcast) ? "channel" : "group";
+                }
+
+                string preview = string.Empty;
+                long lastTs = 0;
+                string lastMsgId = d.top_message > 0 ? FormatMessageId(d.top_message) : string.Empty;
+                if (msgById.TryGetValue($"{chatId}#{d.top_message}", out var topMsg) && topMsg is Message fullMsg)
+                {
+                    lastTs = ToUnixMs(fullMsg.date);
+                    preview = BuildPreview(fullMsg);
+                }
+
+                await _repository.UpsertChatAsync(new HubChatDto
+                {
+                    Platform = Platform,
+                    ChatId = chatId,
+                    ChatType = chatType,
+                    Title = title,
+                    LastMessageId = lastMsgId,
+                    LastMessagePreview = preview,
+                    LastMessageTime = lastTs,
+                    UnreadCount = d.unread_count
+                }, ct).ConfigureAwait(false);
+            }
+
+            foreach (var u in _users.Values)
+            {
+                if (u.IsBot || u.flags.HasFlag(User.Flags.deleted)) continue;
+                contacts.Add(new HubContactDto
+                {
+                    Platform = Platform,
+                    UserId = FormatUserChatId(u.id),
+                    DisplayName = BuildUserDisplayName(u),
+                    Remark = string.Empty,
+                    CategoryName = "Telegram",
+                    CategoryOrder = 0
+                });
+            }
+
+            foreach (var c in _chats.Values)
+            {
+                if (c is Chat chat && !chat.flags.HasFlag(Chat.Flags.deactivated))
+                {
+                    groups.Add(new HubGroupDto
+                    {
+                        Platform = Platform,
+                        GroupId = FormatGroupChatId(chat.id),
+                        Name = chat.title ?? FormatGroupChatId(chat.id),
+                        MemberCount = chat.participants_count
+                    });
+                }
+                else if (c is Channel channel && !channel.flags.HasFlag(Channel.Flags.left))
+                {
+                    groups.Add(new HubGroupDto
+                    {
+                        Platform = Platform,
+                        GroupId = FormatChannelChatId(channel.id),
+                        Name = channel.title ?? FormatChannelChatId(channel.id),
+                        MemberCount = channel.participants_count
+                    });
+                }
+            }
+
+            if (contacts.Count > 0)
+            {
+                await _repository.UpsertContactsAsync(Platform, contacts, ct).ConfigureAwait(false);
+                EventReceived?.Invoke(this, new HubAdapterEvent
+                {
+                    Platform = Platform,
+                    Event = "contacts.synced",
+                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Data = JArray.FromObject(contacts)
+                });
+            }
+
+            if (groups.Count > 0)
+            {
+                await _repository.UpsertGroupsAsync(Platform, groups, ct).ConfigureAwait(false);
+                EventReceived?.Invoke(this, new HubAdapterEvent
+                {
+                    Platform = Platform,
+                    Event = "groups.synced",
+                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    Data = JArray.FromObject(groups)
+                });
+            }
+        }
+
+        public async Task<HubMessageDto> SendMessageAsync(
+            string chatId,
+            IReadOnlyList<HubSegmentDto> segments,
+            string? replyToMessageId = null,
+            string? clientMsgId = null,
+            CancellationToken ct = default)
+        {
+            var client = RequireConnectedClient();
+            var peer = await ResolveInputPeerAsync(chatId, ct).ConfigureAwait(false);
+
+            int replyToId = 0;
+            if (TryParseMessageId(replyToMessageId, out int parsedReply))
+            {
+                replyToId = parsedReply;
+            }
+
+            var textBuilder = new StringBuilder();
+            var mediaSegments = new List<HubSegmentDto>();
+
+            foreach (var seg in segments ?? Array.Empty<HubSegmentDto>())
+            {
+                if (seg == null) continue;
+                string segType = (seg.Type ?? string.Empty).Trim().ToLowerInvariant();
+                if (segType == "reply" && replyToId == 0 && TryParseMessageId(seg.TargetId, out int segReply))
+                {
+                    replyToId = segReply;
+                }
+                else if (segType == "text")
+                {
+                    textBuilder.Append(seg.Text ?? string.Empty);
+                }
+                else if (segType is "at" or "mention")
+                {
+                    textBuilder.Append(!string.IsNullOrEmpty(seg.Text) ? seg.Text : $"@{seg.TargetName ?? seg.TargetId}");
+                }
+                else if (segType is "image" or "audio" or "video" or "file")
+                {
+                    mediaSegments.Add(seg);
+                }
+            }
+
+            string caption = textBuilder.ToString();
+            Message? lastSent = null;
+
+            if (mediaSegments.Count > 0)
+            {
+                for (int i = 0; i < mediaSegments.Count; i++)
+                {
+                    var seg = mediaSegments[i];
+                    var loaded = await LoadOutgoingMediaAsync(seg, ct).ConfigureAwait(false);
+                    if (loaded == null)
+                    {
+                        throw new InvalidOperationException($"Unable to load outgoing media for segment type '{seg.Type}'.");
+                    }
+
+                    string fileName = !string.IsNullOrWhiteSpace(seg.FileName) ? seg.FileName : loaded.FileName ?? $"upload{ExtensionForMime(loaded.MimeType)}";
+                    await using var ms = new MemoryStream(loaded.Data, writable: false);
+                    var uploaded = await client.UploadFileAsync(ms, fileName).ConfigureAwait(false);
+
+                    string segType = (seg.Type ?? "file").Trim().ToLowerInvariant();
+                    string? tgMime = segType switch
+                    {
+                        "image" => "photo",
+                        "video" => "video",
+                        _ => !string.IsNullOrWhiteSpace(seg.MimeType) ? seg.MimeType : loaded.MimeType
+                    };
+
+                    string partCaption = i == 0 ? caption : string.Empty;
+                    int partReply = i == 0 ? replyToId : 0;
+                    lastSent = await client.SendMediaAsync(peer, partCaption, uploaded, tgMime, partReply).ConfigureAwait(false);
+                }
+            }
+            else
+            {
+                lastSent = await client.SendMessageAsync(peer, caption, reply_to_msg_id: replyToId).ConfigureAwait(false);
+            }
+
+            if (lastSent != null)
+            {
+                var dto = await MapMessageAsync(lastSent, emitMediaDownload: false, ct).ConfigureAwait(false);
+                if (dto != null)
+                {
+                    dto.Platform = Platform;
+                    dto.ChatId = chatId;
+                    dto.IsOutgoing = true;
+                    return dto;
+                }
+            }
+
+            return new HubMessageDto
+            {
+                Platform = Platform,
+                ChatId = chatId,
+                MessageId = clientMsgId ?? Guid.NewGuid().ToString("N"),
+                SenderId = SelfId ?? string.Empty,
+                SenderName = SelfDisplayName ?? "Me",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                ReplyToMessageId = replyToId > 0 ? FormatMessageId(replyToId) : string.Empty,
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto>(segments ?? Array.Empty<HubSegmentDto>())
+            };
+        }
+
+        public async Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(
+            string chatId,
+            string? cursor,
+            int limit,
+            CancellationToken ct = default)
+        {
+            var client = RequireConnectedClient();
+            var peer = await ResolveInputPeerAsync(chatId, ct).ConfigureAwait(false);
+            int effectiveLimit = Math.Clamp(limit, 1, 100);
+            int offsetId = ParseHistoryCursor(cursor);
+
+            var history = await client.Messages_GetHistory(
+                peer,
+                offset_id: offsetId,
+                limit: effectiveLimit).ConfigureAwait(false);
+
+            history.CollectUsersChats(_users, _chats);
+
+            var items = new List<HubMessageDto>();
+            int oldestId = 0;
+
+            foreach (var msgBase in history.Messages ?? Array.Empty<MessageBase>())
+            {
+                if (msgBase is not Message msg) continue;
+                var dto = await MapMessageAsync(msg, emitMediaDownload: true, ct).ConfigureAwait(false);
+                if (dto == null) continue;
+                dto.ChatId = chatId;
+                items.Add(dto);
+
+                if (oldestId == 0 || msg.id < oldestId)
+                {
+                    oldestId = msg.id;
+                }
+            }
+
+            bool hasMore = items.Count >= effectiveLimit && oldestId > 1;
+            return new HubPageResult<HubMessageDto>
+            {
+                Items = items,
+                HasMore = hasMore,
+                NextCursor = hasMore ? $"tgid:{oldestId}" : null,
+                Complete = !hasMore
+            };
+        }
+
+        public async Task<AdapterMediaResult?> FetchMediaAsync(string mediaIdOrUrl, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(mediaIdOrUrl)) return null;
+
+            if (_mediaStore != null && MediaProxyService.TryExtractLocalMediaId(mediaIdOrUrl, out string localId))
+            {
+                return await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
+            }
+
+            if (_mediaRefs.TryGetValue(mediaIdOrUrl, out var mediaRef))
+            {
+                var bytes = await DownloadMediaRefBytesAsync(mediaRef, ct).ConfigureAwait(false);
+                if (bytes != null && bytes.Length > 0)
+                {
+                    return new AdapterMediaResult(bytes, mediaRef.MimeType, mediaRef.FileName);
+                }
+            }
+
+            return null;
+        }
+
+        public async Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(resourceId)) return null;
+            if (_cachedMediaUrls.TryGetValue(resourceId, out var existing))
+            {
+                return existing;
+            }
+
+            if (_mediaRefs.TryGetValue(resourceId, out var mediaRef))
+            {
+                return await CacheTelegramMediaAsync(resourceId, mediaRef, ct).ConfigureAwait(false);
+            }
+
+            return null;
+        }
+
+        public async Task<bool> MarkReadAsync(string chatId, CancellationToken ct = default)
+        {
+            var client = RequireConnectedClient();
+            var peer = await ResolveInputPeerAsync(chatId, ct).ConfigureAwait(false);
+            if (TryParseChatId(chatId, out string kind, out long id) && kind == "channel" && _chats.TryGetValue(id, out var cb) && cb is Channel channel)
+            {
+                await client.Channels_ReadHistory(channel, max_id: 0).ConfigureAwait(false);
+                return true;
+            }
+
+            await client.Messages_ReadHistory(peer, max_id: 0).ConfigureAwait(false);
+            return true;
+        }
+
+        public async Task<bool> RecallMessageAsync(string chatId, string messageId, CancellationToken ct = default)
+        {
+            if (!TryParseMessageId(messageId, out int tgMsgId)) return false;
+
+            var client = RequireConnectedClient();
+            if (TryParseChatId(chatId, out string kind, out long id) && kind == "channel")
+            {
+                if (!_chats.TryGetValue(id, out var cb) || cb is not Channel channel)
+                {
+                    await SyncDirectoryAsync(ct).ConfigureAwait(false);
+                    if (!_chats.TryGetValue(id, out cb) || cb is not Channel loadedChannel)
+                    {
+                        return false;
+                    }
+                    channel = loadedChannel;
+                }
+
+                await client.Channels_DeleteMessages(channel, tgMsgId).ConfigureAwait(false);
+                return true;
+            }
+
+            await client.Messages_DeleteMessages(new[] { tgMsgId }, revoke: true).ConfigureAwait(false);
+            return true;
+        }
+
+        private async Task<HubMessageDto?> MapMessageAsync(Message msg, bool emitMediaDownload, CancellationToken ct)
+        {
+            string chatId = PeerToChatId(msg.peer_id);
+            if (string.IsNullOrEmpty(chatId)) return null;
+
+            bool isOutgoing = msg.flags.HasFlag(Message.Flags.out_);
+            long senderUserId = 0;
+            if (msg.from_id is PeerUser fromUser)
+            {
+                senderUserId = fromUser.user_id;
+            }
+            else if (isOutgoing)
+            {
+                senderUserId = _client?.UserId ?? 0;
+            }
+            else if (msg.peer_id is PeerUser peerUser)
+            {
+                senderUserId = peerUser.user_id;
+            }
+
+            string senderId = senderUserId > 0 ? FormatUserChatId(senderUserId) : chatId;
+            string senderName = ResolveSenderName(senderUserId, senderId);
+            string replyTo = msg.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty;
+
+            var segments = new List<HubSegmentDto>();
+            if (msg.media != null)
+            {
+                var mediaSeg = await MapMediaSegmentAsync(msg.media, emitMediaDownload, ct).ConfigureAwait(false);
+                if (mediaSeg != null)
+                {
+                    segments.Add(mediaSeg);
+                }
+            }
+
+            if (!string.IsNullOrEmpty(msg.message))
+            {
+                segments.Add(new HubSegmentDto { Type = "text", Text = msg.message });
+            }
+
+            if (segments.Count == 0)
+            {
+                segments.Add(new HubSegmentDto { Type = "text", Text = string.Empty });
+            }
+
+            return new HubMessageDto
+            {
+                Platform = Platform,
+                ChatId = chatId,
+                MessageId = FormatMessageId(msg.id),
+                SenderId = senderId,
+                SenderName = senderName,
+                Timestamp = ToUnixMs(msg.date),
+                ReplyToMessageId = replyTo,
+                IsOutgoing = isOutgoing,
+                Segments = segments
+            };
+        }
+
+        private async Task<HubSegmentDto?> MapMediaSegmentAsync(MessageMedia media, bool emitMediaDownload, CancellationToken ct)
+        {
+            if (media is MessageMediaPhoto mmp && mmp.photo is Photo photo)
+            {
+                string refId = $"tg:photo:{photo.id}";
+                string fileName = $"tg_photo_{photo.id}.jpg";
+                var mediaRef = new TelegramMediaRef(photo, null, fileName, "image/jpeg");
+                _mediaRefs[refId] = mediaRef;
+
+                string? url = null;
+                if (emitMediaDownload)
+                {
+                    url = await CacheTelegramMediaAsync(refId, mediaRef, ct).ConfigureAwait(false);
+                }
+
+                return new HubSegmentDto
+                {
+                    Type = "image",
+                    FileId = refId,
+                    FileName = fileName,
+                    MimeType = "image/jpeg",
+                    Url = url
+                };
+            }
+
+            if (media is MessageMediaDocument mmd && mmd.document is Document doc)
+            {
+                string refId = $"tg:doc:{doc.id}";
+                string mime = string.IsNullOrWhiteSpace(doc.mime_type) ? "application/octet-stream" : doc.mime_type;
+                string? attrFileName = doc.attributes?.OfType<DocumentAttributeFilename>().FirstOrDefault()?.file_name;
+                bool isSticker = doc.attributes?.OfType<DocumentAttributeSticker>().Any() == true;
+                bool isVoice = doc.attributes?.OfType<DocumentAttributeAudio>().Any(a => a.flags.HasFlag(DocumentAttributeAudio.Flags.voice)) == true;
+                bool isVideo = doc.attributes?.OfType<DocumentAttributeVideo>().Any() == true || mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+
+                string segType;
+                if (isSticker && string.Equals(mime, "image/webp", StringComparison.OrdinalIgnoreCase))
+                {
+                    segType = "image";
+                }
+                else if (isVoice || mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
+                {
+                    segType = "audio";
+                }
+                else if (isVideo)
+                {
+                    segType = "video";
+                }
+                else if (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                {
+                    segType = "image";
+                }
+                else
+                {
+                    segType = "file";
+                }
+
+                string fileName = !string.IsNullOrWhiteSpace(attrFileName)
+                    ? attrFileName
+                    : $"tg_doc_{doc.id}{ExtensionForMime(mime)}";
+
+                var mediaRef = new TelegramMediaRef(null, doc, fileName, mime);
+                _mediaRefs[refId] = mediaRef;
+
+                string? url = null;
+                bool shouldAutoDownload = emitMediaDownload &&
+                    doc.size > 0 &&
+                    doc.size <= MaxAutoDownloadBytes &&
+                    !(isSticker && !string.Equals(mime, "image/webp", StringComparison.OrdinalIgnoreCase));
+
+                if (shouldAutoDownload)
+                {
+                    url = await CacheTelegramMediaAsync(refId, mediaRef, ct).ConfigureAwait(false);
+                }
+
+                return new HubSegmentDto
+                {
+                    Type = segType,
+                    FileId = refId,
+                    FileName = fileName,
+                    MimeType = mime,
+                    FileSize = doc.size,
+                    Url = url
+                };
+            }
+
+            return null;
+        }
+
+        private async Task<string?> CacheTelegramMediaAsync(string refId, TelegramMediaRef mediaRef, CancellationToken ct)
+        {
+            if (_mediaProxy == null) return null;
+            if (_cachedMediaUrls.TryGetValue(refId, out var existing))
+            {
+                return existing;
+            }
+
+            try
+            {
+                byte[]? bytes = await DownloadMediaRefBytesAsync(mediaRef, ct).ConfigureAwait(false);
+                if (bytes == null || bytes.Length == 0) return null;
+
+                await using var ms = new MemoryStream(bytes, writable: false);
+                var (_, url) = await _mediaProxy.SaveUploadAsync(ms, mediaRef.FileName, mediaRef.MimeType, ct).ConfigureAwait(false);
+                _cachedMediaUrls[refId] = url;
+                return url;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private async Task<byte[]?> DownloadMediaRefBytesAsync(TelegramMediaRef mediaRef, CancellationToken ct)
+        {
+            var client = _client;
+            if (client == null || _status != AdapterStatus.Connected) return null;
+
+            await using var ms = new MemoryStream();
+            if (mediaRef.Photo != null)
+            {
+                await client.DownloadFileAsync(mediaRef.Photo, ms).ConfigureAwait(false);
+                return ms.ToArray();
+            }
+
+            if (mediaRef.Document != null)
+            {
+                await client.DownloadFileAsync(mediaRef.Document, ms).ConfigureAwait(false);
+                return ms.ToArray();
+            }
+
+            return null;
+        }
+
+        private async Task<AdapterMediaResult?> LoadOutgoingMediaAsync(HubSegmentDto seg, CancellationToken ct)
+        {
+            string? source = !string.IsNullOrWhiteSpace(seg.Url) ? seg.Url : seg.FileId;
+            if (string.IsNullOrWhiteSpace(source)) return null;
+
+            if (source.StartsWith("base64://", StringComparison.OrdinalIgnoreCase))
+            {
+                byte[] data = Convert.FromBase64String(source.Substring("base64://".Length));
+                string mime = !string.IsNullOrWhiteSpace(seg.MimeType) ? seg.MimeType : "application/octet-stream";
+                return new AdapterMediaResult(data, mime, seg.FileName);
+            }
+
+            if (source.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                int comma = source.IndexOf(',');
+                if (comma > 0)
+                {
+                    string meta = source.Substring(5, comma - 5);
+                    string mime = meta.Split(';')[0];
+                    if (string.IsNullOrWhiteSpace(mime)) mime = seg.MimeType ?? "application/octet-stream";
+                    byte[] data = Convert.FromBase64String(source.Substring(comma + 1));
+                    return new AdapterMediaResult(data, mime, seg.FileName);
+                }
+            }
+
+            if (_mediaStore != null && MediaProxyService.TryExtractLocalMediaId(source, out string localId))
+            {
+                return await _mediaStore.ReadCachedMediaAsync(localId, ct).ConfigureAwait(false);
+            }
+
+            return null;
+        }
+
+        private async Task<InputPeer> ResolveInputPeerAsync(string chatId, CancellationToken ct)
+        {
+            if (!TryParseChatId(chatId, out string kind, out long id))
+            {
+                throw new ArgumentException($"Invalid Telegram chat_id: {chatId}", nameof(chatId));
+            }
+
+            if (TryGetCachedInputPeer(kind, id, out var cached))
+            {
+                return cached;
+            }
+
+            await SyncDirectoryAsync(ct).ConfigureAwait(false);
+
+            if (TryGetCachedInputPeer(kind, id, out var refreshed))
+            {
+                return refreshed;
+            }
+
+            throw new InvalidOperationException($"Telegram peer not found in cache for '{chatId}'. Sync dialogs first.");
+        }
+
+        private bool TryGetCachedInputPeer(string kind, long id, out InputPeer peer)
+        {
+            peer = InputPeer.Self;
+            if (kind == "user" && _users.TryGetValue(id, out var user))
+            {
+                peer = user.ToInputPeer();
+                return true;
+            }
+            if ((kind == "chat" || kind == "channel") && _chats.TryGetValue(id, out var chat))
+            {
+                peer = chat.ToInputPeer();
+                return true;
+            }
+            return false;
+        }
+
+        private WTelegram.Client RequireConnectedClient()
+        {
+            var client = _client;
+            if (client == null || _status != AdapterStatus.Connected)
+            {
+                throw new InvalidOperationException("Telegram adapter is not connected.");
+            }
+            return client;
+        }
+
+        private string PeerToChatId(Peer? peer) => peer switch
+        {
+            PeerUser pu => FormatUserChatId(pu.user_id),
+            PeerChat pc => FormatGroupChatId(pc.chat_id),
+            PeerChannel pch => FormatChannelChatId(pch.channel_id),
+            _ => string.Empty
+        };
+
+        private string ResolveSenderName(long userId, string fallback)
+        {
+            if (userId > 0 && _users.TryGetValue(userId, out var u))
+            {
+                return BuildUserDisplayName(u);
+            }
+            return fallback;
+        }
+
+        private static string BuildUserDisplayName(User user)
+        {
+            string full = $"{user.first_name} {user.last_name}".Trim();
+            if (!string.IsNullOrEmpty(full)) return full;
+            if (!string.IsNullOrWhiteSpace(user.username)) return "@" + user.username;
+            return user.id.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string BuildPreview(Message msg)
+        {
+            if (!string.IsNullOrWhiteSpace(msg.message))
+            {
+                string trimmed = msg.message.Trim();
+                return trimmed.Length > 120 ? trimmed.Substring(0, 120) : trimmed;
+            }
+            if (msg.media is MessageMediaPhoto) return "[Photo]";
+            if (msg.media is MessageMediaDocument mmd && mmd.document is Document doc)
+            {
+                if (doc.attributes?.OfType<DocumentAttributeSticker>().Any() == true) return "[Sticker]";
+                if (doc.attributes?.OfType<DocumentAttributeAudio>().Any(a => a.flags.HasFlag(DocumentAttributeAudio.Flags.voice)) == true) return "[Voice]";
+                if (doc.attributes?.OfType<DocumentAttributeVideo>().Any() == true) return "[Video]";
+                return "[File]";
+            }
+            return string.Empty;
+        }
+
+        private static string ExtensionForMime(string? mime) => (mime ?? string.Empty).ToLowerInvariant() switch
+        {
+            "image/jpeg" => ".jpg",
+            "image/png" => ".png",
+            "image/gif" => ".gif",
+            "image/webp" => ".webp",
+            "video/mp4" => ".mp4",
+            "video/webm" => ".webm",
+            "audio/ogg" => ".ogg",
+            "audio/mpeg" => ".mp3",
+            "audio/mp4" => ".m4a",
+            "application/pdf" => ".pdf",
+            _ => ".bin"
+        };
+
+        private static long ToUnixMs(DateTime dt)
+        {
+            var utc = dt.Kind == DateTimeKind.Utc ? dt : DateTime.SpecifyKind(dt, DateTimeKind.Utc);
+            return new DateTimeOffset(utc).ToUnixTimeMilliseconds();
+        }
+
+        private static bool IsDirectoryExistingAndWritable(string dirPath)
+        {
+            try
+            {
+                if (!Directory.Exists(dirPath)) return false;
+                string probe = Path.Combine(dirPath, $".write-probe-{Guid.NewGuid():N}");
+                using (var fs = new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.WriteByte(0);
+                }
+                File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void EnsureSafeWTelegramLogger()
+        {
+            if (Interlocked.CompareExchange(ref _loggerConfigured, 1, 0) != 0)
+            {
+                return;
+            }
+
+            // Keep WTelegram logs quiet and never emit secrets (api_hash, phone, codes, 2FA password).
+            WTelegram.Helpers.Log = (lvl, str) =>
+            {
+                if (lvl < 3 || string.IsNullOrWhiteSpace(str)) return;
+                if (str.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+                    str.Contains("verification_code", StringComparison.OrdinalIgnoreCase) ||
+                    str.Contains("api_hash", StringComparison.OrdinalIgnoreCase) ||
+                    str.Contains("phone_number", StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+                Console.Error.WriteLine($"[WTelegram:{lvl}] {str}");
+            };
+        }
+
+        private string SanitizeErrorMessage(Exception ex)
+        {
+            string msg = ex.Message ?? "Telegram error.";
+            if (!string.IsNullOrEmpty(_config.ApiHash))
+            {
+                msg = msg.Replace(_config.ApiHash, "[redacted]", StringComparison.OrdinalIgnoreCase);
+            }
+            if (!string.IsNullOrEmpty(_config.PhoneNumber))
+            {
+                msg = msg.Replace(_config.PhoneNumber, "[redacted]", StringComparison.OrdinalIgnoreCase);
+            }
+            return msg;
+        }
+
+        private void EmitMessageEvent(string eventName, HubMessageDto dto)
+        {
+            EventReceived?.Invoke(this, new HubAdapterEvent
+            {
+                Platform = Platform,
+                Event = eventName,
+                Timestamp = dto.Timestamp > 0 ? dto.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Data = JToken.FromObject(dto)
+            });
+        }
+
+        private void EmitStatus()
+        {
+            var data = new JObject
+            {
+                ["platform"] = Platform,
+                ["connected"] = _status == AdapterStatus.Connected,
+                ["status"] = _status.ToString().ToLowerInvariant(),
+                ["requires_2fa"] = _requiresTwoFactorPassword
+            };
+
+            if (!string.IsNullOrEmpty(_qrCodeData))
+            {
+                data["qr_code"] = _qrCodeData;
+            }
+            if (!string.IsNullOrEmpty(_authPrompt))
+            {
+                data["auth_prompt"] = _authPrompt;
+            }
+            if (!string.IsNullOrEmpty(SelfId))
+            {
+                data["self_id"] = SelfId;
+            }
+            if (!string.IsNullOrEmpty(SelfDisplayName))
+            {
+                data["self_name"] = SelfDisplayName;
+            }
+
+            EventReceived?.Invoke(this, new HubAdapterEvent
+            {
+                Platform = Platform,
+                Event = "platform.status",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Data = data
+            });
+        }
+    }
+}
