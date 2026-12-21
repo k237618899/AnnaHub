@@ -75,6 +75,188 @@ namespace AnnaHub.Tests
             Assert.Equal("teams:real-msg-999", pageAfter.Items[0].MessageId);
         }
 
+        [Fact]
+        public async Task History_RemoteIncompleteState_SurvivesLocalRequery()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter
+            {
+                HistoryHandler = (_, _, _) => new HubPageResult<HubMessageDto>
+                {
+                    Items = new List<HubMessageDto> { Message("teams:remote-1", 100) },
+                    HasMore = true,
+                    NextCursor = "seq:42",
+                    Complete = true,
+                    Retryable = false
+                }
+            };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(HistoryRequest("teams:chat-1", null, 50));
+
+            Assert.True(resp.Ok);
+            var page = resp.Data!.ToObject<HubPageResult<HubMessageDto>>()!;
+            Assert.Single(page.Items);
+            Assert.True(page.HasMore);
+            Assert.Equal("seq:42", page.NextCursor);
+            Assert.True(page.Complete);
+            Assert.False(page.Retryable);
+        }
+
+        [Fact]
+        public async Task History_RetryableEmptyRemote_KeepsCachedMessagesAndReportsRetry()
+        {
+            var repo = new InMemoryHubRepository();
+            await repo.UpsertMessageAsync(Message("teams:cached-1", 50));
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter
+            {
+                HistoryHandler = (_, _, _) => new HubPageResult<HubMessageDto>
+                {
+                    Items = new List<HubMessageDto>(),
+                    HasMore = true,
+                    Complete = false,
+                    Retryable = true,
+                    Error = "History sync is busy."
+                }
+            };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(HistoryRequest("teams:chat-1", null, 50));
+
+            Assert.True(resp.Ok);
+            var page = resp.Data!.ToObject<HubPageResult<HubMessageDto>>()!;
+            Assert.Single(page.Items);
+            Assert.Equal("teams:cached-1", page.Items[0].MessageId);
+            Assert.False(page.Complete);
+            Assert.True(page.Retryable);
+            Assert.Equal("History sync is busy.", page.Error);
+        }
+
+        [Fact]
+        public async Task History_RemoteException_KeepsCachedPageAndReportsRetry()
+        {
+            var repo = new InMemoryHubRepository();
+            await repo.UpsertMessageAsync(Message("teams:cached-2", 50));
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter
+            {
+                HistoryHandler = (_, _, _) => throw new InvalidOperationException("sidecar offline")
+            };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(HistoryRequest("teams:chat-1", null, 50));
+
+            Assert.True(resp.Ok);
+            var page = resp.Data!.ToObject<HubPageResult<HubMessageDto>>()!;
+            Assert.Single(page.Items);
+            Assert.Equal("teams:cached-2", page.Items[0].MessageId);
+            Assert.False(page.Complete);
+            Assert.True(page.Retryable);
+            Assert.False(string.IsNullOrWhiteSpace(page.Error));
+        }
+
+        [Fact]
+        public async Task History_AdapterCursorEmptyComplete_IsReturnedAsTerminal()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter
+            {
+                HistoryHandler = (_, cursor, _) =>
+                {
+                    Assert.Equal("seq:50", cursor);
+                    return new HubPageResult<HubMessageDto>
+                    {
+                        Items = new List<HubMessageDto>(),
+                        HasMore = false,
+                        NextCursor = null,
+                        Complete = true,
+                        Retryable = false
+                    };
+                }
+            };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(HistoryRequest("teams:chat-1", "seq:50", 50));
+
+            Assert.True(resp.Ok);
+            var page = resp.Data!.ToObject<HubPageResult<HubMessageDto>>()!;
+            Assert.Empty(page.Items);
+            Assert.False(page.HasMore);
+            Assert.True(page.Complete);
+            Assert.False(page.Retryable);
+        }
+
+        [Fact]
+        public async Task MediaResolve_ForwardsResourceIdToAdapter()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter { ResolvedMediaUrl = "/media/media-7?token=abc" };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "media-1",
+                Action = "media.resolve",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject { ["resource_id"] = "teams-resource:7" }
+            });
+
+            Assert.True(resp.Ok);
+            Assert.Equal("teams-resource:7", adapter.LastResolvedResourceId);
+            Assert.Equal("/media/media-7?token=abc", resp.Data?["url"]?.ToString());
+        }
+
+        [Fact]
+        public async Task FileResolve_FallsBackToMediaResolveForHistoryResource()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter { ResolvedMediaUrl = "/media/history-7?token=abc" };
+            router.RegisterAdapter(adapter);
+
+            var resp = await router.HandleClientRpcAsync(new HubRequest
+            {
+                Id = "file-1",
+                Action = "file.resolve",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject
+                {
+                    ["chat_id"] = "teams:chat-1",
+                    ["file_id"] = "whatsapp-history:chat:msg"
+                }
+            });
+
+            Assert.True(resp.Ok);
+            Assert.Equal("whatsapp-history:chat:msg", adapter.LastResolvedResourceId);
+            Assert.Equal("/media/history-7?token=abc", resp.Data?["url"]?.ToString());
+        }
+
+        private static HubRequest HistoryRequest(string chatId, string? cursor, int limit)
+            => new HubRequest
+            {
+                Id = "history-" + Guid.NewGuid().ToString("N"),
+                Action = "message.history",
+                Platform = HubPlatforms.Teams,
+                Params = new JObject { ["chat_id"] = chatId, ["cursor"] = cursor, ["limit"] = limit }
+            };
+
+        private static HubMessageDto Message(string id, long timestamp)
+            => new HubMessageDto
+            {
+                Platform = HubPlatforms.Teams,
+                ChatId = "teams:chat-1",
+                MessageId = id,
+                SenderId = "teams:self",
+                SenderName = "Me",
+                Timestamp = timestamp,
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "cached" } }
+            };
+
         private sealed class FakePlatformAdapter : IPlatformAdapter
         {
             public string Platform => HubPlatforms.Teams;
@@ -85,6 +267,9 @@ namespace AnnaHub.Tests
             public AdapterStatus Status => AdapterStatus.Connected;
             public string? QrCodeData => null;
             public HubMessageDto? NextSentMessage { get; set; }
+            public Func<string, string?, int, HubPageResult<HubMessageDto>>? HistoryHandler { get; set; }
+            public string? ResolvedMediaUrl { get; set; }
+            public string? LastResolvedResourceId { get; private set; }
 
             public event EventHandler<HubAdapterEvent>? EventReceived;
 
@@ -100,7 +285,14 @@ namespace AnnaHub.Tests
                 => Task.FromResult(NextSentMessage!);
 
             public Task<HubPageResult<HubMessageDto>> FetchHistoryAsync(string chatId, string? cursor, int limit, CancellationToken ct = default)
-                => Task.FromResult(new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>() });
+                => Task.FromResult(HistoryHandler?.Invoke(chatId, cursor, limit)
+                    ?? new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>() });
+
+            public Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
+            {
+                LastResolvedResourceId = resourceId;
+                return Task.FromResult(ResolvedMediaUrl);
+            }
 
             public Task<AdapterMediaResult?> FetchMediaAsync(string mediaIdOrUrl, CancellationToken ct = default)
                 => Task.FromResult<AdapterMediaResult?>(null);

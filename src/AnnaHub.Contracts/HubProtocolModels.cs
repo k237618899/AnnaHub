@@ -261,6 +261,21 @@ namespace AnnaHub.Contracts
 
         [JsonProperty("has_more")]
         public bool HasMore { get; set; }
+
+        /// <summary>
+        /// Optional history delivery state. Null means the adapter does not report it
+        /// (non-history pages and legacy adapters keep their existing wire shape).
+        /// </summary>
+        [JsonProperty("complete", NullValueHandling = NullValueHandling.Ignore)]
+        public bool? Complete { get; set; }
+
+        /// <summary>True when the caller may retry the same history request later.</summary>
+        [JsonProperty("retryable", NullValueHandling = NullValueHandling.Ignore)]
+        public bool? Retryable { get; set; }
+
+        /// <summary>Safe, user-presentable reason when remote history was incomplete.</summary>
+        [JsonProperty("error", NullValueHandling = NullValueHandling.Ignore)]
+        public string Error { get; set; }
     }
 
     public sealed class AdapterRegisterPayload

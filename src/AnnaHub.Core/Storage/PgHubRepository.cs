@@ -185,25 +185,38 @@ namespace AnnaHub.Core.Storage
                                   !string.Equals(platform, HubPlatforms.All, StringComparison.OrdinalIgnoreCase);
             bool hasCursor = TryDecodeChatCursor(cursor, out bool cursorPinned, out long cursorMs, out string cursorKey);
 
+            // Directory avatars for WhatsApp are uploaded asynchronously after the first
+            // chat.updated event. Prefer the latest directory avatar so a refreshed avatar
+            // is returned by chats.list even before another message arrives for the chat.
             var sb = new StringBuilder("""
-                SELECT chat_key, platform, chat_id, chat_type, title, avatar_url,
-                       last_message_id, last_message_preview, last_message_ms,
-                       unread_count, is_pinned, is_muted
-                FROM hub_chats
+                SELECT c.chat_key, c.platform, c.chat_id, c.chat_type, c.title,
+                       COALESCE(
+                           (SELECT NULLIF(ct.avatar_url, '') FROM hub_contacts ct
+                             WHERE ct.platform = c.platform AND ct.user_id = c.chat_id
+                             ORDER BY ct.updated_at_ms DESC LIMIT 1),
+                           (SELECT NULLIF(g.avatar_url, '') FROM hub_groups g
+                             WHERE g.platform = c.platform AND g.group_id = c.chat_id
+                             ORDER BY g.updated_at_ms DESC LIMIT 1),
+                           NULLIF(c.avatar_url, ''),
+                           ''
+                       ) AS avatar_url,
+                       c.last_message_id, c.last_message_preview, c.last_message_ms,
+                       c.unread_count, c.is_pinned, c.is_muted
+                FROM hub_chats c
                 WHERE 1=1
                 """);
 
             if (filterPlatform)
             {
-                sb.Append(" AND platform = @platform");
+                sb.Append(" AND c.platform = @platform");
             }
 
             if (hasCursor)
             {
-                sb.Append(" AND (is_pinned, last_message_ms, chat_key) < (@c_pinned, @c_ms, @c_key)");
+                sb.Append(" AND (c.is_pinned, c.last_message_ms, c.chat_key) < (@c_pinned, @c_ms, @c_key)");
             }
 
-            sb.Append(" ORDER BY is_pinned DESC, last_message_ms DESC, chat_key DESC LIMIT @limit;");
+            sb.Append(" ORDER BY c.is_pinned DESC, c.last_message_ms DESC, c.chat_key DESC LIMIT @limit;");
 
             await using var cmd = _dataSource.CreateCommand(sb.ToString());
             if (filterPlatform)
@@ -362,7 +375,7 @@ namespace AnnaHub.Core.Storage
                 )
                 ON CONFLICT (message_key) DO UPDATE SET
                     sender_name = EXCLUDED.sender_name,
-                    sender_avatar_url = EXCLUDED.sender_avatar_url,
+                    sender_avatar_url = COALESCE(NULLIF(EXCLUDED.sender_avatar_url, ''), hub_messages.sender_avatar_url),
                     is_recalled = EXCLUDED.is_recalled,
                     segments = EXCLUDED.segments,
                     preview_text = EXCLUDED.preview_text
@@ -526,7 +539,7 @@ namespace AnnaHub.Core.Storage
                 ON CONFLICT (contact_key) DO UPDATE SET
                     display_name = EXCLUDED.display_name,
                     remark = EXCLUDED.remark,
-                    avatar_url = EXCLUDED.avatar_url,
+                    avatar_url = COALESCE(NULLIF(EXCLUDED.avatar_url, ''), hub_contacts.avatar_url),
                     category_name = EXCLUDED.category_name,
                     category_order = EXCLUDED.category_order,
                     updated_at_ms = EXCLUDED.updated_at_ms;
@@ -604,7 +617,7 @@ namespace AnnaHub.Core.Storage
                 VALUES (@group_key, @platform, @group_id, @name, @avatar_url, @member_count, @updated_at_ms)
                 ON CONFLICT (group_key) DO UPDATE SET
                     name = EXCLUDED.name,
-                    avatar_url = EXCLUDED.avatar_url,
+                    avatar_url = COALESCE(NULLIF(EXCLUDED.avatar_url, ''), hub_groups.avatar_url),
                     member_count = EXCLUDED.member_count,
                     updated_at_ms = EXCLUDED.updated_at_ms;
                 """;

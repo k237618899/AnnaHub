@@ -24,6 +24,9 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ConnectionStrings__Postgres: "Host=postgres;Port=5432;Database=annahub;Username=annahub;Password=annahub_dev_password"
+      ANNAHUB_CLIENT_TOKEN: "${ANNAHUB_CLIENT_TOKEN:-}"
+      ANNAHUB_ADAPTER_TOKEN: "${ANNAHUB_ADAPTER_TOKEN:-}"
+      ANNAHUB_MEDIA_SECRET: "${ANNAHUB_MEDIA_SECRET:-}"
     volumes:
       - /root/.config/rclone:/root/.config/rclone
       - media_cache:/app/media-cache

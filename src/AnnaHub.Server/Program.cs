@@ -29,9 +29,12 @@ builder.Services.AddSingleton(sp => new AdminAuthService(
     builder.Configuration["Hub:AdminPassword"]));
 builder.Services.AddSingleton<HubRouterService>();
 builder.Services.AddSingleton<SidecarAdapterHost>();
+string? mediaSecret = builder.Configuration["Hub:MediaSecret"]
+    ?? Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_SECRET");
 builder.Services.AddSingleton(_ => new MediaProxyService(
     Path.Combine(builder.Environment.ContentRootPath, "media-cache"),
-    builder.Configuration["Hub:MediaSecret"]));
+    mediaSecret,
+    MediaProxyOptions.FromEnvironment()));
 
 var app = builder.Build();
 

@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新 |
 | **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（`--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
-| **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息 |
+| **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、上傳端點 `X-Adapter-Token` 驗證 |
 | **LINE** | Rust Sidecar（`line-rs`） | ⏳ 計畫中 | 預留 `/internal/adapter` 協議 |
 
 ---
@@ -69,6 +69,16 @@ services:
 
 > 若要啟用 Microsoft Teams `rclone` 模式，請先在宿主機完成 `rclone config`，`docker-compose.yml` 已將 `/root/.config/rclone` 掛載進容器。
 
+媒體端點與 WhatsApp 上傳採預設拒絕（fail-closed），請在 `AnnaHub/.env`（已列入 `.gitignore`）設定共用權杖；Compose 會把 `ANNAHUB_CLIENT_TOKEN` 與 `ANNAHUB_MEDIA_SECRET` 注入 AnnaHub，並把 `ANNAHUB_ADAPTER_TOKEN` 同時注入 AnnaHub 與 `wa-adapter`：
+
+```dotenv
+ANNAHUB_CLIENT_TOKEN=change-me-client-token
+ANNAHUB_ADAPTER_TOKEN=change-me-adapter-token
+ANNAHUB_MEDIA_SECRET=change-me-media-signing-secret
+```
+
+`ANNAHUB_CLIENT_TOKEN` 是 Desktop／Android／WP 客戶端連線 `/ws` 與存取 `/media` 的共用權杖；`ANNAHUB_ADAPTER_TOKEN` 是 Sidecar 上傳與內部連線的權杖。`ANNAHUB_MEDIA_SECRET` 未設定時，AnnaHub 會在 `media-cache` Volume 首次啟動時自動產生並持久化一把隨機簽章金鑰（多實例部署請明示設定同一把）。
+
 ### 3. 啟動服務
 
 ```bash
@@ -94,10 +104,13 @@ docker compose --profile whatsapp up -d --build
 | `ADMIN_PASSWORD` | _(空)_ | `/setup` 後台初始化管理員密碼 |
 | `ANNAHUB_SESSION_SECRET` | _(自動產生)_ | 後台登入 Cookie 簽章金鑰 |
 | `ANNAHUB_SECRET_KEY` | `annahub-dev-secret-key-change-me` | 加密資料庫內 Adapter 設定的金鑰（務必固定） |
-| `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` Sidecar 共用權杖（選填） |
+| `ANNAHUB_CLIENT_TOKEN` | _(空)_ | 客戶端存取 `/ws` 與 `/media` 的共用權杖；未設定時媒體端點回 `503`（`/ws` 仍依原設計不強制） |
+| `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` 與 `/media/upload` 的 Sidecar 共用權杖；上傳端點未設定時回 `503`，WhatsApp 上傳必須設定 |
+| `ANNAHUB_MEDIA_SECRET` | _(自動產生並持久化)_ | `/media/{id}?token=...` 簽章金鑰；未設定時在 `media-cache/.media-signing-key` 產生隨機金鑰 |
 | `ANNAHUB_HWACCEL` | `auto` | 影片轉碼硬體加速模式：`auto`、`nvenc`、`cpu` |
 | `ANNAHUB_MEDIA_CACHE_MAX_MB` | `512` | `/app/media-cache` LRU 容量上限（MB） |
 | `ANNAHUB_MEDIA_CACHE_TTL_HOURS` | `72` | 媒體快取檔案保留時間（小時） |
+| `ANNAHUB_MEDIA_MAX_UPLOAD_MB` | `100` | `/media/upload` 單檔大小上限（MB） |
 
 ---
 
@@ -112,7 +125,7 @@ AnnaHub/
 ├── adapters/
 │   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
 ├── tests/
-│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 18 項全數通過）
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 34 項全數通過）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
 

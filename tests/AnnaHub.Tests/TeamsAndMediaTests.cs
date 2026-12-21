@@ -80,7 +80,11 @@ namespace AnnaHub.Tests
             try
             {
                 var service = new MediaProxyService(tempDir, "test-secret");
-                await using var ms = new MemoryStream(Encoding.UTF8.GetBytes("hello-image-bytes"));
+                await using var ms = new MemoryStream(new byte[]
+                {
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                    (byte)'h', (byte)'e', (byte)'l', (byte)'l', (byte)'o'
+                });
                 var (mediaId, url) = await service.SaveUploadAsync(ms, "sample.png", "image/png");
 
                 Assert.EndsWith(".png", mediaId);

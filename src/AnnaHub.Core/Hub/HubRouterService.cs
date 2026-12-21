@@ -307,10 +307,37 @@ namespace AnnaHub.Core.Hub
                             page = remote;
                         }
                     }
+
+                    // Adapter history metadata describes the remote fetch, not the local cache.
+                    // A failed empty fetch must stay retryable even when cached messages exist.
+                    bool? remoteComplete = remote.Complete;
+                    if (remoteComplete == null && remote.Retryable == true) remoteComplete = false;
+                    page.Complete = remoteComplete ?? page.Complete;
+                    page.Retryable = remote.Retryable ?? page.Retryable;
+                    if (!string.IsNullOrWhiteSpace(remote.Error)) page.Error = remote.Error;
+                    if (remote.HasMore)
+                    {
+                        page.HasMore = true;
+                        if (string.IsNullOrWhiteSpace(page.NextCursor) &&
+                            !string.IsNullOrWhiteSpace(remote.NextCursor))
+                        {
+                            page.NextCursor = remote.NextCursor;
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch
                 {
-                    // Return cached page if remote history fails
+                    // Keep the cached page usable, but tell the client that it can retry.
+                    page.Retryable = true;
+                    page.Complete = false;
+                    if (string.IsNullOrWhiteSpace(page.Error))
+                    {
+                        page.Error = "Remote history is temporarily unavailable.";
+                    }
                 }
             }
 
@@ -534,6 +561,12 @@ namespace AnnaHub.Core.Hub
             }
 
             string? url = await adapter.ResolveFileUrlAsync(chatId, fileId, ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                // Sidecars expose media.resolve rather than a separate file.resolve verb.
+                // History attachments carry a resolvable media resource id as their file_id.
+                url = await adapter.ResolveMediaUrlAsync(fileId, ct).ConfigureAwait(false);
+            }
             return OkResponse(id, new JObject { ["url"] = url ?? string.Empty });
         }
 

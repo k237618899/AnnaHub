@@ -242,12 +242,49 @@ namespace AnnaHub.Core.Hub
                 }
 
                 var resp = await CallAsync("messages.history", args, ct).ConfigureAwait(false);
-
-                return resp.Data?.ToObject<HubPageResult<HubMessageDto>>() ?? new HubPageResult<HubMessageDto>
+                var page = resp.Data?.ToObject<HubPageResult<HubMessageDto>>();
+                if (resp.Ok && page != null)
                 {
-                    Items = new List<HubMessageDto>(),
-                    HasMore = false
-                };
+                    return page;
+                }
+
+                // Keep a partial page if the adapter sent one, but never report a failed
+                // history call as a complete empty page. Older sidecars that only return
+                // ok=false are retryable by default.
+                page ??= new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>() };
+                page.Items ??= new List<HubMessageDto>();
+                page.Complete ??= false;
+                page.Retryable ??= true;
+                if (string.IsNullOrWhiteSpace(page.Error))
+                {
+                    page.Error = string.IsNullOrWhiteSpace(resp.Error)
+                        ? "Remote history is temporarily unavailable."
+                        : resp.Error;
+                }
+                return page;
+            }
+
+            public async Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
+            {
+                if (string.IsNullOrWhiteSpace(resourceId)) return null;
+                try
+                {
+                    var resp = await CallAsync("media.resolve", new JObject
+                    {
+                        ["resource_id"] = resourceId
+                    }, ct).ConfigureAwait(false);
+                    if (!resp.Ok) return null;
+                    string? url = resp.Data?["url"]?.ToString();
+                    return string.IsNullOrWhiteSpace(url) ? null : url;
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch
+                {
+                    return null;
+                }
             }
 
             public Task<AdapterMediaResult?> FetchMediaAsync(string mediaIdOrUrl, CancellationToken ct = default)

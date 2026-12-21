@@ -60,4 +60,36 @@ public sealed class ContractSerializationTests
         Assert.True(obj["is_pinned"]?.Value<bool>());
         Assert.False(obj["is_muted"]?.Value<bool>());
     }
+
+    [Fact]
+    public void HubPageResult_Serializes_Optional_History_State()
+    {
+        var page = new HubPageResult<HubMessageDto>
+        {
+            Items = new List<HubMessageDto>(),
+            HasMore = true,
+            Complete = false,
+            Retryable = true,
+            Error = "History is still syncing."
+        };
+
+        var obj = JObject.Parse(JsonConvert.SerializeObject(page));
+
+        Assert.True(obj["has_more"]!.Value<bool>());
+        Assert.False(obj["complete"]!.Value<bool>());
+        Assert.True(obj["retryable"]!.Value<bool>());
+        Assert.Equal("History is still syncing.", obj["error"]!.Value<string>());
+    }
+
+    [Fact]
+    public void HubPageResult_Omits_History_State_When_Not_Set()
+    {
+        var page = new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>() };
+
+        var obj = JObject.Parse(JsonConvert.SerializeObject(page));
+
+        Assert.Null(obj["complete"]);
+        Assert.Null(obj["retryable"]);
+        Assert.Null(obj["error"]);
+    }
 }

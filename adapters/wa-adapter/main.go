@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/textproto"
+	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -113,6 +117,7 @@ type HubContact struct {
 	Platform      string `json:"platform"`
 	UserID        string `json:"user_id"`
 	DisplayName   string `json:"display_name"`
+	AvatarUrl     string `json:"avatar_url,omitempty"`
 	CategoryName  string `json:"category_name,omitempty"`
 	CategoryOrder int    `json:"category_order,omitempty"`
 }
@@ -120,7 +125,8 @@ type HubContact struct {
 type HubGroup struct {
 	Platform    string `json:"platform"`
 	GroupID     string `json:"group_id"`
-	Title       string `json:"title"`
+	Name        string `json:"name"`
+	AvatarUrl   string `json:"avatar_url,omitempty"`
 	MemberCount int    `json:"member_count,omitempty"`
 }
 
@@ -141,7 +147,16 @@ type Bridge struct {
 	oldestMsg  map[string]types.MessageInfo
 
 	histMu      sync.Mutex
-	pendingHist map[string]chan []*HubMessage
+	pendingHist map[string]*historyWaiter
+
+	avatarMu           sync.Mutex
+	avatars            map[string]avatarCacheEntry
+	avatarInFlight     map[string]*avatarFlight
+	profilePictureInfo func(ctx context.Context, jid types.JID) (*types.ProfilePictureInfo, error)
+	downloadMedia      func(ctx context.Context, msg whatsmeow.DownloadableMessage) ([]byte, error)
+	historyQuiet       time.Duration
+	historyTimeout     time.Duration
+	historyMedia       *historyMediaCache
 
 	waMu     sync.Mutex
 	waCancel context.CancelFunc
@@ -184,17 +199,20 @@ func main() {
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
 	bridge := &Bridge{
-		wsURL:        wsURL,
-		httpBase:     httpBase,
-		adapterToken: token,
-		client:       client,
-		httpClient:   &http.Client{Timeout: 60 * time.Second},
-		status:       "Connecting",
-		groupNames:   make(map[string]string),
-		pushNames:    make(map[string]string),
-		oldestMsg:    make(map[string]types.MessageInfo),
-		pendingHist:  make(map[string]chan []*HubMessage),
-		appCtx:       ctx,
+		wsURL:          wsURL,
+		httpBase:       httpBase,
+		adapterToken:   token,
+		client:         client,
+		httpClient:     &http.Client{Timeout: 60 * time.Second},
+		status:         "Connecting",
+		groupNames:     make(map[string]string),
+		pushNames:      make(map[string]string),
+		oldestMsg:      make(map[string]types.MessageInfo),
+		pendingHist:    make(map[string]*historyWaiter),
+		avatars:        make(map[string]avatarCacheEntry),
+		avatarInFlight: make(map[string]*avatarFlight),
+		historyMedia:   newHistoryMediaCache(defaultHistoryMediaCacheBytes, defaultHistoryMediaMaxEntries),
+		appCtx:         ctx,
 	}
 
 	client.AddEventHandler(bridge.handleWAEvent)
@@ -491,6 +509,8 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 					if pj, err := types.ParseJID(p); err == nil {
 						senderJID = pj
 					}
+				} else if key.GetFromMe() && b.client != nil && b.client.Store != nil && b.client.Store.ID != nil {
+					senderJID = b.client.Store.ID.ToNonAD()
 				}
 				ts := time.Unix(int64(webMsg.GetMessageTimestamp()), 0)
 				if pn := strings.TrimSpace(webMsg.GetPushName()); pn != "" && !key.GetFromMe() {
@@ -509,6 +529,12 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 				}
 				b.recordOldestMessage(info)
 				skipMedia := time.Since(ts) > 24*time.Hour
+				if skipMedia {
+					// Old media is not downloaded eagerly. Retain the raw
+					// message (keys/direct path) in a bounded in-memory cache
+					// so media.resolve can fetch it later on demand.
+					b.cacheHistoryMedia(chatJID, info.ID, webMsg.GetMessage())
+				}
 				converted := b.convertMessage(ctx, info, webMsg.GetMessage(), skipMedia)
 				if converted == nil {
 					continue
@@ -519,8 +545,17 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 					latest = converted
 				}
 			}
+			onDemand := syncType == "ON_DEMAND"
+			if onDemand {
+				signal := historySignalForConversation(conv)
+				// A fully completed sync (progress 100) is also a definitive
+				// end marker even when no conversation-level flag is present.
+				if evt.Data.GetProgress() >= 100 {
+					signal.complete = true
+				}
+				b.notifyPendingHistory(hubChatID, batch, signal)
+			}
 			if len(batch) > 0 {
-				b.notifyPendingHistory(hubChatID, batch)
 				log.Printf("[WA] HistorySync (%s) chat=%s msgs=%d", syncType, hubChatID, len(batch))
 			}
 			if latest != nil && syncType != "ON_DEMAND" {
@@ -534,6 +569,7 @@ func (b *Bridge) handleWAEvent(rawEvt interface{}) {
 					ChatID:             latest.ChatID,
 					ChatType:           chatTypeOf(chatJID),
 					Title:              title,
+					AvatarUrl:          b.avatarURLForJID(chatJID),
 					LastMessageID:      latest.MessageID,
 					LastMessagePreview: previewOf(latest.Segments),
 					LastMessageTime:    latest.Timestamp,
@@ -556,19 +592,6 @@ func (b *Bridge) recordOldestMessage(info types.MessageInfo) {
 	cur, exists := b.oldestMsg[hubChatID]
 	if !exists || info.Timestamp.Before(cur.Timestamp) {
 		b.oldestMsg[hubChatID] = info
-	}
-}
-
-func (b *Bridge) notifyPendingHistory(hubChatID string, batch []*HubMessage) {
-	b.histMu.Lock()
-	ch := b.pendingHist[hubChatID]
-	b.histMu.Unlock()
-	if ch == nil {
-		return
-	}
-	select {
-	case ch <- batch:
-	default:
 	}
 }
 
@@ -643,6 +666,7 @@ func (b *Bridge) emitMessageAndChat(msg *HubMessage, chatJID types.JID) {
 		ChatID:             msg.ChatID,
 		ChatType:           chatTypeOf(chatJID),
 		Title:              title,
+		AvatarUrl:          b.avatarURLForJID(chatJID),
 		LastMessageID:      msg.MessageID,
 		LastMessagePreview: preview,
 		LastMessageTime:    msg.Timestamp,
@@ -656,6 +680,10 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 
 	segs := make([]HubSegment, 0, 2)
 	replyTo := ""
+	historyFileID := ""
+	if skipMediaDownload {
+		historyFileID = newHistoryMediaResourceID(info.Chat, info.ID)
+	}
 
 	switch {
 	case m.GetConversation() != "":
@@ -681,7 +709,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		if !skipMediaDownload {
 			url = b.downloadAndUploadMedia(ctx, img, "image.jpg", img.GetMimetype())
 		}
-		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: img.GetMimetype(), Text: b.resolveMentions(ctx, img.GetCaption(), ci)})
+		segs = append(segs, HubSegment{Type: "image", Url: url, FileID: historyFileID, MimeType: img.GetMimetype(), Text: b.resolveMentions(ctx, img.GetCaption(), ci)})
 		if img.GetCaption() != "" {
 			segs = append(segs, HubSegment{Type: "text", Text: b.resolveMentions(ctx, img.GetCaption(), ci)})
 		}
@@ -696,7 +724,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		if !skipMediaDownload {
 			url = b.downloadAndUploadMedia(ctx, vid, "video.mp4", vid.GetMimetype())
 		}
-		segs = append(segs, HubSegment{Type: "video", Url: url, MimeType: vid.GetMimetype()})
+		segs = append(segs, HubSegment{Type: "video", Url: url, FileID: historyFileID, MimeType: vid.GetMimetype()})
 		if vid.GetCaption() != "" {
 			segs = append(segs, HubSegment{Type: "text", Text: b.resolveMentions(ctx, vid.GetCaption(), ci)})
 		}
@@ -707,7 +735,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		if !skipMediaDownload {
 			url = b.downloadAndUploadMedia(ctx, aud, "voice.ogg", aud.GetMimetype())
 		}
-		segs = append(segs, HubSegment{Type: "audio", Url: url, MimeType: aud.GetMimetype()})
+		segs = append(segs, HubSegment{Type: "audio", Url: url, FileID: historyFileID, MimeType: aud.GetMimetype()})
 
 	case m.GetDocumentMessage() != nil:
 		doc := m.GetDocumentMessage()
@@ -724,7 +752,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 			v := int64(doc.GetFileLength())
 			sz = &v
 		}
-		segs = append(segs, HubSegment{Type: "file", Url: url, FileName: fn, MimeType: doc.GetMimetype(), FileSize: sz})
+		segs = append(segs, HubSegment{Type: "file", Url: url, FileID: historyFileID, FileName: fn, MimeType: doc.GetMimetype(), FileSize: sz})
 
 	case m.GetStickerMessage() != nil:
 		stk := m.GetStickerMessage()
@@ -732,7 +760,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		if !skipMediaDownload {
 			url = b.downloadAndUploadMedia(ctx, stk, "sticker.webp", stk.GetMimetype())
 		}
-		segs = append(segs, HubSegment{Type: "image", Url: url, MimeType: stk.GetMimetype(), Text: "[Sticker]"})
+		segs = append(segs, HubSegment{Type: "image", Url: url, FileID: historyFileID, MimeType: stk.GetMimetype(), Text: "[Sticker]"})
 
 	case m.GetLocationMessage() != nil:
 		loc := m.GetLocationMessage()
@@ -779,6 +807,7 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 		MessageID:        "whatsapp:" + string(info.ID),
 		SenderID:         "whatsapp:" + senderJID.String(),
 		SenderName:       senderName,
+		SenderAvatarUrl:  b.avatarURLForJID(senderJID),
 		Timestamp:        tsMs,
 		ReplyToMessageID: replyTo,
 		IsOutgoing:       info.IsFromMe,
@@ -787,10 +816,13 @@ func (b *Bridge) convertMessage(ctx context.Context, info types.MessageInfo, m *
 }
 
 func (b *Bridge) downloadAndUploadMedia(ctx context.Context, dm whatsmeow.DownloadableMessage, fileName, mimeType string) string {
-	data, err := b.client.Download(ctx, dm)
+	data, err := b.downloadHistoryMedia(ctx, dm)
 	if err != nil || len(data) == 0 {
 		log.Printf("[WA] media download failed (%s): %v", fileName, err)
 		return ""
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = http.DetectContentType(data)
 	}
 	url, err := b.uploadToHubMedia(ctx, data, fileName, mimeType)
 	if err != nil {
@@ -801,9 +833,28 @@ func (b *Bridge) downloadAndUploadMedia(ctx context.Context, dm whatsmeow.Downlo
 }
 
 func (b *Bridge) uploadToHubMedia(ctx context.Context, data []byte, fileName, mimeType string) (string, error) {
+	token := strings.TrimSpace(b.adapterToken)
+	if token == "" {
+		return "", fmt.Errorf("adapter token is not configured; refusing to upload media to Hub")
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("refusing to upload empty media to Hub")
+	}
+	if strings.TrimSpace(b.httpBase) == "" {
+		return "", fmt.Errorf("Hub HTTP base URL is not configured")
+	}
+	cleanName, asciiName := sanitizeUploadFileName(fileName)
+	contentType := normalizeUploadMimeType(mimeType, data)
+
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
-	part, err := writer.CreateFormFile("file", fileName)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition", fmt.Sprintf(
+		`form-data; name="file"; filename="%s"; filename*=UTF-8''%s`,
+		asciiName, encodeRFC5987(cleanName),
+	))
+	header.Set("Content-Type", contentType)
+	part, err := writer.CreatePart(header)
 	if err != nil {
 		return "", err
 	}
@@ -819,9 +870,8 @@ func (b *Bridge) uploadToHubMedia(ctx context.Context, data []byte, fileName, mi
 		return "", err
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
-	if mimeType != "" {
-		req.Header.Set("X-Mime-Type", mimeType)
-	}
+	req.Header.Set("X-Adapter-Token", token)
+	req.Header.Set("X-Mime-Type", contentType)
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
@@ -829,17 +879,97 @@ func (b *Bridge) uploadToHubMedia(ctx context.Context, data []byte, fileName, mi
 	}
 	defer resp.Body.Close()
 
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail := uploadErrorDetail(responseBody)
+		if detail != "" {
+			return "", fmt.Errorf("hub /media/upload HTTP %d: %s", resp.StatusCode, detail)
+		}
 		return "", fmt.Errorf("hub /media/upload HTTP %d", resp.StatusCode)
+	}
+	if readErr != nil {
+		return "", fmt.Errorf("read hub /media/upload response: %w", readErr)
 	}
 
 	var parsed struct {
 		URL string `json:"url"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return "", err
+	if err := json.Unmarshal(responseBody, &parsed); err != nil {
+		return "", fmt.Errorf("decode hub /media/upload response: %w", err)
+	}
+	if strings.TrimSpace(parsed.URL) == "" {
+		return "", fmt.Errorf("hub /media/upload returned an empty media URL")
 	}
 	return parsed.URL, nil
+}
+
+// normalizeUploadMimeType uses the WhatsApp-declared type when it is valid and
+// falls back to sniffing the downloaded bytes. The Hub ignores generic binary
+// part types in favour of X-Mime-Type, so both values must agree.
+func normalizeUploadMimeType(raw string, data []byte) string {
+	raw = strings.TrimSpace(raw)
+	if raw != "" {
+		if mediaType, _, err := mime.ParseMediaType(raw); err == nil && mediaType != "" {
+			return raw
+		}
+	}
+	if len(data) > 0 {
+		return http.DetectContentType(data)
+	}
+	return "application/octet-stream"
+}
+
+// sanitizeUploadFileName returns a clean Unicode name and an ASCII-only
+// fallback for the legacy filename= parameter. Path separators, control
+// characters and quotes are never sent in Content-Disposition.
+func sanitizeUploadFileName(raw string) (clean, asciiFallback string) {
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	name := path.Base(strings.TrimSpace(raw))
+	if name == "" || name == "." || name == "/" {
+		name = "upload.bin"
+	}
+	var cleanBuilder, fallbackBuilder strings.Builder
+	for _, r := range name {
+		if r == '"' || r == '\\' || r < 0x20 || r == 0x7f {
+			continue
+		}
+		cleanBuilder.WriteRune(r)
+		if r >= 0x20 && r <= 0x7e {
+			fallbackBuilder.WriteRune(r)
+		} else {
+			fallbackBuilder.WriteByte('_')
+		}
+	}
+	clean = strings.TrimSpace(cleanBuilder.String())
+	asciiFallback = strings.TrimSpace(fallbackBuilder.String())
+	if clean == "" || clean == "." || clean == ".." {
+		clean = "upload.bin"
+	}
+	if asciiFallback == "" || asciiFallback == "." || asciiFallback == ".." {
+		asciiFallback = "upload.bin"
+	}
+	return clean, asciiFallback
+}
+
+func encodeRFC5987(value string) string {
+	// QueryEscape percent-encodes UTF-8 bytes; RFC 5987 requires %20 for space.
+	return strings.ReplaceAll(url.QueryEscape(value), "+", "%20")
+}
+
+func uploadErrorDetail(body []byte) string {
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+	detail := ""
+	if json.Unmarshal(body, &apiErr) == nil && strings.TrimSpace(apiErr.Error) != "" {
+		detail = strings.TrimSpace(apiErr.Error)
+	} else {
+		detail = strings.TrimSpace(string(body))
+	}
+	if runes := []rune(detail); len(runes) > 300 {
+		detail = string(runes[:300]) + "…"
+	}
+	return detail
 }
 
 func (b *Bridge) resolveChatTitle(chatJID types.JID, explicitTitle, fallbackSender string) string {
@@ -914,6 +1044,7 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 				Platform:      platformID,
 				UserID:        uid,
 				DisplayName:   name,
+				AvatarUrl:     b.cachedAvatarURL(jid),
 				CategoryName:  "WhatsApp",
 				CategoryOrder: 500,
 			}
@@ -927,10 +1058,15 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 		}
 		uid := "whatsapp:" + k
 		if _, exists := seenUsers[uid]; !exists && name != "" {
+			avatarURL := ""
+			if jid, err := types.ParseJID(k); err == nil {
+				avatarURL = b.cachedAvatarURL(jid)
+			}
 			seenUsers[uid] = HubContact{
 				Platform:      platformID,
 				UserID:        uid,
 				DisplayName:   name,
+				AvatarUrl:     avatarURL,
 				CategoryName:  "WhatsApp",
 				CategoryOrder: 500,
 			}
@@ -938,29 +1074,33 @@ func (b *Bridge) syncDirectory(ctx context.Context) {
 	}
 	b.statusMu.RUnlock()
 
-	if len(seenUsers) > 0 {
-		contacts := make([]HubContact, 0, len(seenUsers))
-		for _, c := range seenUsers {
-			contacts = append(contacts, c)
-		}
+	contacts := make([]HubContact, 0, len(seenUsers))
+	for _, c := range seenUsers {
+		contacts = append(contacts, c)
+	}
+	if len(contacts) > 0 {
 		b.emitEvent("contacts.synced", time.Now().UnixMilli(), contacts)
 	}
 
 	groups, err := b.client.GetJoinedGroups(ctx)
+	hubGroups := make([]HubGroup, 0)
 	if err == nil && len(groups) > 0 {
-		hubGroups := make([]HubGroup, 0, len(groups))
 		b.statusMu.Lock()
 		for _, g := range groups {
 			b.groupNames[g.JID.String()] = g.Name
 			hubGroups = append(hubGroups, HubGroup{
 				Platform:    platformID,
 				GroupID:     "whatsapp:" + g.JID.String(),
-				Title:       g.Name,
+				Name:        g.Name,
+				AvatarUrl:   b.cachedAvatarURL(g.JID),
 				MemberCount: len(g.Participants),
 			})
 		}
 		b.statusMu.Unlock()
 		b.emitEvent("groups.synced", time.Now().UnixMilli(), hubGroups)
+	}
+	if len(contacts) > 0 || len(hubGroups) > 0 {
+		go b.refreshDirectoryAvatars(contacts, hubGroups)
 	}
 }
 
@@ -981,6 +1121,8 @@ func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
 		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
 	case "messages.history":
 		b.handleHistory(ctx, call)
+	case "media.resolve":
+		b.handleMediaResolve(ctx, call)
 	case "logout":
 		err := b.client.Logout(ctx)
 		if err != nil {
@@ -991,109 +1133,6 @@ func (b *Bridge) handleCall(ctx context.Context, call CallRequest) {
 		b.respond(call.ID, true, map[string]bool{"ok": true}, "")
 	default:
 		b.respond(call.ID, false, nil, "unsupported sidecar action: "+call.Action)
-	}
-}
-
-func (b *Bridge) handleHistory(ctx context.Context, call CallRequest) {
-	var params struct {
-		ChatID            string `json:"chat_id"`
-		Limit             int    `json:"limit"`
-		AnchorMessageID   string `json:"anchor_message_id"`
-		AnchorTimestampMs int64  `json:"anchor_timestamp_ms"`
-		AnchorIsFromMe    bool   `json:"anchor_is_from_me"`
-	}
-	if err := json.Unmarshal(call.Params, &params); err != nil {
-		b.respond(call.ID, false, nil, err.Error())
-		return
-	}
-
-	if !b.client.IsLoggedIn() || !b.client.IsConnected() || b.client.Store.ID == nil {
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-		return
-	}
-
-	chatJID, err := types.ParseJID(stripPrefix(params.ChatID))
-	if err != nil {
-		b.respond(call.ID, false, nil, "invalid chat_id JID: "+err.Error())
-		return
-	}
-	hubChatID := "whatsapp:" + chatJID.ToNonAD().String()
-
-	count := params.Limit
-	if count <= 0 || count > 50 {
-		count = 50
-	}
-
-	var anchor types.MessageInfo
-	if params.AnchorMessageID != "" {
-		ts := time.Now()
-		if params.AnchorTimestampMs > 0 {
-			ts = time.UnixMilli(params.AnchorTimestampMs)
-		}
-		anchor = types.MessageInfo{
-			MessageSource: types.MessageSource{
-				Chat:     chatJID.ToNonAD(),
-				IsFromMe: params.AnchorIsFromMe,
-				IsGroup:  chatJID.Server == types.GroupServer,
-			},
-			ID:        types.MessageID(stripPrefix(params.AnchorMessageID)),
-			Timestamp: ts,
-		}
-	} else {
-		b.histMu.Lock()
-		saved, ok := b.oldestMsg[hubChatID]
-		b.histMu.Unlock()
-		if !ok {
-			b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-			return
-		}
-		anchor = saved
-	}
-
-	b.histMu.Lock()
-	if _, busy := b.pendingHist[hubChatID]; busy {
-		b.histMu.Unlock()
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-		return
-	}
-	ch := make(chan []*HubMessage, 4)
-	b.pendingHist[hubChatID] = ch
-	b.histMu.Unlock()
-
-	defer func() {
-		b.histMu.Lock()
-		delete(b.pendingHist, hubChatID)
-		b.histMu.Unlock()
-	}()
-
-	reqMsg := b.client.BuildHistorySyncRequest(&anchor, count)
-	if reqMsg == nil {
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-		return
-	}
-
-	log.Printf("[WA] Requesting ON_DEMAND history chat=%s anchor=%s count=%d", hubChatID, anchor.ID, count)
-	if _, err := b.client.SendMessage(ctx, b.client.Store.ID.ToNonAD(), reqMsg, whatsmeow.SendRequestExtra{Peer: true}); err != nil {
-		log.Printf("[WA] BuildHistorySyncRequest send failed: %v", err)
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-		return
-	}
-
-	waitTimer := time.NewTimer(12 * time.Second)
-	defer waitTimer.Stop()
-
-	select {
-	case batch := <-ch:
-		b.respond(call.ID, true, map[string]interface{}{
-			"items":       batch,
-			"has_more":    len(batch) > 0,
-			"next_cursor": nil,
-		}, "")
-	case <-waitTimer.C:
-		log.Printf("[WA] ON_DEMAND history timed out after 12s for chat=%s", hubChatID)
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
-	case <-ctx.Done():
-		b.respond(call.ID, true, map[string]interface{}{"items": []interface{}{}, "has_more": false, "next_cursor": nil}, "")
 	}
 }
 

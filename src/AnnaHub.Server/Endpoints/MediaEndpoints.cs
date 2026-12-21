@@ -2,9 +2,12 @@ using System;
 using System.Threading.Tasks;
 using AnnaHub.Core.Hub;
 using AnnaHub.Core.Media;
+using AnnaHub.Server.Security;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Configuration;
 
 namespace AnnaHub.Server.Endpoints
 {
@@ -16,8 +19,18 @@ namespace AnnaHub.Server.Endpoints
                 string kind,
                 HttpContext context,
                 MediaProxyService mediaService,
-                HubRouterService router) =>
+                HubRouterService router,
+                IConfiguration config) =>
             {
+                if (!MediaAccessAuth.IsClientTokenConfigured(config))
+                {
+                    return Results.Json(new { error = "Media access is disabled: Hub:ClientToken / ANNAHUB_CLIENT_TOKEN is not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+                if (!MediaAccessAuth.HasValidClientAccess(context, config))
+                {
+                    return Results.Json(new { error = "Valid Hub client token is required" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
                 string? rawUrl = context.Request.Query["url"].ToString();
                 if (string.IsNullOrWhiteSpace(rawUrl))
                 {
@@ -30,7 +43,13 @@ namespace AnnaHub.Server.Endpoints
                     !rawUri.AbsolutePath.StartsWith("/media/proxy/", StringComparison.OrdinalIgnoreCase) &&
                     string.Equals(rawUri.Host, context.Request.Host.Host, StringComparison.OrdinalIgnoreCase))
                 {
-                    string localMediaId = rawUri.AbsolutePath.Substring("/media/".Length).Trim('/');
+                    string localMediaId = Uri.UnescapeDataString(rawUri.AbsolutePath.Substring("/media/".Length).Trim('/'));
+                    string? localToken = QueryHelpers.ParseQuery(rawUri.Query)["token"].ToString();
+                    if (string.IsNullOrEmpty(localToken) || !mediaService.ValidateToken(localMediaId, localToken))
+                    {
+                        return Results.Json(new { error = "Local media requires a valid media token" }, statusCode: StatusCodes.Status401Unauthorized);
+                    }
+
                     var localRes = await mediaService.GetMediaAsync(localMediaId, thumb: string.Equals(kind, "image", StringComparison.OrdinalIgnoreCase) && width.HasValue, width: width, transcode: string.Equals(kind, "video", StringComparison.OrdinalIgnoreCase) ? "mp4" : null, ct: context.RequestAborted).ConfigureAwait(false);
                     if (localRes == null)
                     {
@@ -40,7 +59,7 @@ namespace AnnaHub.Server.Endpoints
                 }
 
                 var result = await mediaService.ProxyExternalMediaAsync(kind, rawUrl, width, context.RequestAborted).ConfigureAwait(false);
-                if (result.File == null && result.NeedsRefresh)
+                if (result.File == null && result.NeedsRefresh && !result.Rejected)
                 {
                     string? platform = context.Request.Query["platform"].ToString();
                     string? chatId = context.Request.Query["chat_id"].ToString();
@@ -58,7 +77,9 @@ namespace AnnaHub.Server.Endpoints
 
                 if (result.File == null)
                 {
-                    int statusCode = result.UpstreamStatusCode is 400 or 403 or 404 or 410 ? 502 : (result.UpstreamStatusCode > 0 ? 502 : 404);
+                    int statusCode = result.Rejected
+                        ? StatusCodes.Status400BadRequest
+                        : (result.UpstreamStatusCode > 0 ? StatusCodes.Status502BadGateway : StatusCodes.Status404NotFound);
                     return Results.Json(new { error = result.Error ?? "Media proxy failed" }, statusCode: statusCode);
                 }
 
@@ -68,16 +89,26 @@ namespace AnnaHub.Server.Endpoints
             endpoints.MapGet("/media/{mediaId}", async (
                 string mediaId,
                 HttpContext context,
-                MediaProxyService mediaService) =>
+                MediaProxyService mediaService,
+                IConfiguration config) =>
             {
-                string? token = context.Request.Query["token"].ToString();
-                if (!string.IsNullOrEmpty(token) && !mediaService.ValidateToken(mediaId, token))
+                if (!MediaAccessAuth.IsClientTokenConfigured(config))
                 {
-                    return Results.Unauthorized();
+                    return Results.Json(new { error = "Media access is disabled: Hub:ClientToken / ANNAHUB_CLIENT_TOKEN is not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+                if (!MediaAccessAuth.HasValidClientAccess(context, config))
+                {
+                    return Results.Json(new { error = "Valid Hub client token is required" }, statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                string? token = context.Request.Query["token"].ToString();
+                if (string.IsNullOrEmpty(token) || !mediaService.ValidateToken(mediaId, token))
+                {
+                    return Results.Json(new { error = "Valid media token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
                 bool thumb = context.Request.Query["thumb"].ToString() == "1";
-                int? width = int.TryParse(context.Request.Query["w"].ToString(), out int w) ? w : null;
+                int? width = int.TryParse(context.Request.Query["w"], out int w) ? w : null;
                 string? transcode = context.Request.Query["transcode"].ToString();
 
                 var result = await mediaService.GetMediaAsync(mediaId, thumb, width, transcode, context.RequestAborted).ConfigureAwait(false);
@@ -91,30 +122,75 @@ namespace AnnaHub.Server.Endpoints
 
             endpoints.MapPost("/media/upload", async (
                 HttpContext context,
-                MediaProxyService mediaService) =>
+                MediaProxyService mediaService,
+                IConfiguration config) =>
             {
-                if (context.Request.HasFormContentType)
+                if (!MediaAccessAuth.IsAdapterTokenConfigured(config))
                 {
-                    var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
-                    var file = form.Files.Count > 0 ? form.Files[0] : null;
-                    if (file == null)
-                    {
-                        return Results.BadRequest(new { error = "No file uploaded" });
-                    }
-
-                    await using var stream = file.OpenReadStream();
-                    var (mediaId, url) = await mediaService.SaveUploadAsync(stream, file.FileName, file.ContentType, context.RequestAborted).ConfigureAwait(false);
-                    return Results.Ok(new { media_id = mediaId, url });
+                    return Results.Json(new { error = "Uploads are disabled: Hub:AdapterToken / ANNAHUB_ADAPTER_TOKEN is not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                }
+                if (!MediaAccessAuth.HasValidAdapterAccess(context, config))
+                {
+                    return Results.Json(new { error = "Valid adapter token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                string? fileName = context.Request.Headers["X-File-Name"].ToString();
-                var (id, mediaUrl) = await mediaService.SaveUploadAsync(
-                    context.Request.Body,
-                    string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName,
-                    context.Request.ContentType,
-                    context.RequestAborted).ConfigureAwait(false);
+                // Allow a small margin for multipart boundaries/headers, but refuse
+                // obviously oversized or unbounded multipart bodies before buffering.
+                const long multipartOverheadAllowance = 1024 * 1024;
+                if (context.Request.ContentLength.HasValue && context.Request.ContentLength.Value > mediaService.MaxUploadBytes + multipartOverheadAllowance)
+                {
+                    return Results.Json(new { error = "Upload exceeds the configured size limit" }, statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
 
-                return Results.Ok(new { media_id = id, url = mediaUrl });
+                try
+                {
+                    if (context.Request.HasFormContentType)
+                    {
+                        if (!context.Request.ContentLength.HasValue)
+                        {
+                            return Results.Json(new { error = "Multipart upload requires a Content-Length header" }, statusCode: StatusCodes.Status411LengthRequired);
+                        }
+
+                        var form = await context.Request.ReadFormAsync(context.RequestAborted).ConfigureAwait(false);
+                        var file = form.Files.Count > 0 ? form.Files[0] : null;
+                        if (file == null)
+                        {
+                            return Results.BadRequest(new { error = "No file uploaded" });
+                        }
+
+                        string declaredMime = file.ContentType;
+                        if (MediaFileInspector.IsGenericBinaryMime(declaredMime))
+                        {
+                            string headerMime = context.Request.Headers["X-Mime-Type"].ToString();
+                            if (!string.IsNullOrWhiteSpace(headerMime)) declaredMime = headerMime;
+                        }
+
+                        await using var stream = file.OpenReadStream();
+                        var (mediaId, url) = await mediaService.SaveUploadAsync(stream, file.FileName, declaredMime, context.RequestAborted).ConfigureAwait(false);
+                        return Results.Ok(new { media_id = mediaId, url });
+                    }
+
+                    string? fileName = context.Request.Headers["X-File-Name"].ToString();
+                    var (id, mediaUrl) = await mediaService.SaveUploadAsync(
+                        context.Request.Body,
+                        string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName,
+                        context.Request.ContentType,
+                        context.RequestAborted).ConfigureAwait(false);
+
+                    return Results.Ok(new { media_id = id, url = mediaUrl });
+                }
+                catch (MediaValidationException ex)
+                {
+                    return Results.Json(new { error = ex.Message }, statusCode: ex.TooLarge ? StatusCodes.Status413PayloadTooLarge : StatusCodes.Status400BadRequest);
+                }
+                catch (InvalidDataException)
+                {
+                    return Results.BadRequest(new { error = "Malformed upload payload" });
+                }
+                catch (BadHttpRequestException)
+                {
+                    return Results.BadRequest(new { error = "Malformed upload request" });
+                }
             });
 
             return endpoints;

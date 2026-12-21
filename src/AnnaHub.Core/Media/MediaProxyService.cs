@@ -6,6 +6,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
@@ -19,13 +20,15 @@ namespace AnnaHub.Core.Media
         MediaFileResult? File,
         bool NeedsRefresh = false,
         int UpstreamStatusCode = 0,
-        string? Error = null);
+        string? Error = null,
+        bool Rejected = false);
 
     public sealed class MediaProxyService
     {
         private readonly string _cacheDir;
         private readonly byte[] _hmacKey;
-        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(120) };
+        private readonly HttpClient _httpClient;
+        private readonly MediaProxyOptions _options;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
         private readonly SemaphoreSlim _hwProbeLock = new(1, 1);
         private readonly long _maxCacheBytes;
@@ -34,11 +37,66 @@ namespace AnnaHub.Core.Media
         private bool? _nvencAvailable;
         private long _lastCleanupTicks;
 
-        public MediaProxyService(string cacheDir, string? signingSecret = null)
+        public MediaProxyService(string cacheDir, string? signingSecret = null, MediaProxyOptions? options = null)
         {
             _cacheDir = cacheDir ?? throw new ArgumentNullException(nameof(cacheDir));
             Directory.CreateDirectory(_cacheDir);
-            _hmacKey = SHA256.HashData(Encoding.UTF8.GetBytes(signingSecret ?? "annahub-media-default-secret"));
+            _hmacKey = LoadOrCreateSigningKey(_cacheDir, signingSecret);
+            _options = options ?? MediaProxyOptions.FromEnvironment();
+
+            var handler = new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                AutomaticDecompression = DecompressionMethods.None,
+                PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+                ConnectCallback = async (ctx, cancellationToken) =>
+                {
+                    string host = ctx.DnsEndPoint.Host;
+                    int port = ctx.DnsEndPoint.Port;
+                    if (_options.AllowedPorts != null && !_options.AllowedPorts.Contains(port))
+                    {
+                        throw new MediaUrlRejectedException($"Port {port} is not allowed");
+                    }
+
+                    IPAddress[] addresses;
+                    if (IPAddress.TryParse(host, out var literal))
+                    {
+                        addresses = new[] { literal };
+                    }
+                    else
+                    {
+                        addresses = await Dns.GetHostAddressesAsync(host, cancellationToken).ConfigureAwait(false);
+                    }
+
+                    Exception? lastError = null;
+                    foreach (var address in addresses)
+                    {
+                        if (!_options.AllowPrivateNetworks && !MediaUrlGuard.IsAllowedAddress(address))
+                        {
+                            lastError = new MediaUrlRejectedException("Upstream host resolved to a private or reserved address");
+                            continue;
+                        }
+
+                        var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
+                        {
+                            NoDelay = true
+                        };
+                        try
+                        {
+                            await socket.ConnectAsync(new IPEndPoint(address, port), cancellationToken).ConfigureAwait(false);
+                            return new NetworkStream(socket, ownsSocket: true);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            socket.Dispose();
+                            lastError = ex;
+                        }
+                    }
+
+                    throw lastError ?? new HttpRequestException("Upstream host has no allowed address");
+                }
+            };
+            _httpClient = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(120) };
 
             int maxMb = int.TryParse(Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_CACHE_MAX_MB"), out int parsedMb) && parsedMb > 0
                 ? parsedMb
@@ -50,6 +108,58 @@ namespace AnnaHub.Core.Media
             _cacheTtl = TimeSpan.FromHours(ttlHours);
             _hwAccelMode = (Environment.GetEnvironmentVariable("ANNAHUB_HWACCEL") ?? "auto").Trim().ToLowerInvariant();
             MaybeCleanupCache(force: true);
+        }
+
+        public long MaxUploadBytes => _options.MaxUploadBytes;
+
+        private static byte[] LoadOrCreateSigningKey(string cacheDir, string? signingSecret)
+        {
+            if (!string.IsNullOrWhiteSpace(signingSecret))
+            {
+                return SHA256.HashData(Encoding.UTF8.GetBytes(signingSecret));
+            }
+
+            // No hard-coded fallback secret: generate a random key on first use and
+            // persist it next to the cache so previously issued media URLs stay valid
+            // across restarts. Production multi-instance deployments should set
+            // ANNAHUB_MEDIA_SECRET explicitly.
+            string keyPath = Path.Combine(cacheDir, ".media-signing-key");
+            if (File.Exists(keyPath))
+            {
+                return ReadSigningKey(keyPath);
+            }
+
+            byte[] generated = RandomNumberGenerator.GetBytes(32);
+            try
+            {
+                using (var fs = new FileStream(keyPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    byte[] text = Encoding.ASCII.GetBytes(Convert.ToHexString(generated));
+                    fs.Write(text, 0, text.Length);
+                    fs.Flush(true);
+                }
+                if (!OperatingSystem.IsWindows())
+                {
+                    try { File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite); } catch { }
+                }
+                return generated;
+            }
+            catch (IOException) when (File.Exists(keyPath))
+            {
+                return ReadSigningKey(keyPath);
+            }
+        }
+
+        private static byte[] ReadSigningKey(string keyPath)
+        {
+            string text = File.ReadAllText(keyPath).Trim();
+            byte[]? key = null;
+            try { key = Convert.FromHexString(text); } catch (FormatException) { }
+            if (key == null || key.Length < 32)
+            {
+                throw new InvalidOperationException("Media signing key file is invalid: " + keyPath);
+            }
+            return key;
         }
 
         public string CreateToken(string mediaId)
@@ -73,18 +183,68 @@ namespace AnnaHub.Core.Media
             string? mimeType,
             CancellationToken ct = default)
         {
-            string ext = Path.GetExtension(fileName ?? string.Empty);
-            if (string.IsNullOrWhiteSpace(ext)) ext = ".bin";
-            string mediaId = $"{Guid.NewGuid():N}{ext}";
-            string targetPath = Path.Combine(_cacheDir, mediaId);
-
-            await using (var fs = File.Create(targetPath))
+            string tmpPath = Path.Combine(_cacheDir, $".upload-{Guid.NewGuid():N}.tmp");
+            try
             {
-                await content.CopyToAsync(fs, ct).ConfigureAwait(false);
-            }
+                long total = 0;
+                byte[] buffer = new byte[81920];
+                await using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                {
+                    int read;
+                    while ((read = await content.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+                    {
+                        total += read;
+                        if (total > _options.MaxUploadBytes)
+                        {
+                            throw new MediaValidationException("Upload exceeds the configured size limit", tooLarge: true);
+                        }
+                        await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                    }
+                }
 
-            string token = CreateToken(mediaId);
-            return (mediaId, $"/media/{mediaId}?token={token}");
+                if (total == 0)
+                {
+                    throw new MediaValidationException("Upload is empty");
+                }
+
+                byte[] header = ReadHeader(tmpPath, 4096);
+                string ext = MediaFileInspector.ResolveUploadExtension(header, mimeType, fileName);
+                string mediaId = $"{Guid.NewGuid():N}{ext}";
+                string targetPath = Path.Combine(_cacheDir, mediaId);
+                File.Move(tmpPath, targetPath, overwrite: false);
+
+                string token = CreateToken(mediaId);
+                return (mediaId, $"/media/{mediaId}?token={token}");
+            }
+            catch
+            {
+                TryDeleteFile(tmpPath);
+                throw;
+            }
+        }
+
+        private static byte[] ReadHeader(string path, int maxBytes)
+        {
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            byte[] buffer = new byte[(int)Math.Min(maxBytes, fs.Length)];
+            int offset = 0;
+            while (offset < buffer.Length)
+            {
+                int read = fs.Read(buffer, offset, buffer.Length - offset);
+                if (read <= 0) break;
+                offset += read;
+            }
+            return offset == buffer.Length ? buffer : buffer.AsSpan(0, offset).ToArray();
+        }
+
+        private static bool IsSafeMediaId(string mediaId)
+        {
+            if (string.IsNullOrEmpty(mediaId) || mediaId.Length > 200 || mediaId[0] == '.') return false;
+            foreach (char c in mediaId)
+            {
+                if (!char.IsLetterOrDigit(c) && c != '.' && c != '_' && c != '-') return false;
+            }
+            return !mediaId.Contains("..", StringComparison.Ordinal);
         }
 
         public async Task<MediaFileResult?> GetMediaAsync(
@@ -94,6 +254,7 @@ namespace AnnaHub.Core.Media
             string? transcode = null,
             CancellationToken ct = default)
         {
+            if (!IsSafeMediaId(mediaId)) return null;
             string safeId = Path.GetFileName(mediaId);
             string sourcePath = Path.Combine(_cacheDir, safeId);
             if (!File.Exists(sourcePath))
@@ -133,7 +294,7 @@ namespace AnnaHub.Core.Media
                 }
             }
 
-            return new MediaFileResult(sourcePath, GuessMimeType(safeId));
+            return new MediaFileResult(sourcePath, MediaFileInspector.GuessMimeType(safeId));
         }
 
         public async Task<MediaProxyResult> ProxyExternalMediaAsync(
@@ -142,14 +303,25 @@ namespace AnnaHub.Core.Media
             int? width = null,
             CancellationToken ct = default)
         {
+            string normalizedKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
             if (string.IsNullOrWhiteSpace(rawUrl) ||
-                !Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri) ||
-                (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+                !Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri))
             {
-                return new MediaProxyResult(null, Error: "Invalid upstream media URL");
+                return new MediaProxyResult(null, Error: "Invalid upstream media URL", Rejected: true);
+            }
+            if (normalizedKind is not ("image" or "audio" or "video"))
+            {
+                return new MediaProxyResult(null, Error: $"Unsupported proxy kind: {normalizedKind}", Rejected: true);
+            }
+            try
+            {
+                await MediaUrlGuard.ValidateAsync(uri, _options, ct).ConfigureAwait(false);
+            }
+            catch (MediaUrlRejectedException ex)
+            {
+                return new MediaProxyResult(null, Error: "Upstream URL is not allowed: " + ex.Message, Rejected: true);
             }
 
-            string normalizedKind = (kind ?? string.Empty).Trim().ToLowerInvariant();
             string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(rawUrl))).ToLowerInvariant();
             string srcPath = Path.Combine(_cacheDir, $"proxy_{hash}.src");
 
@@ -172,18 +344,13 @@ namespace AnnaHub.Core.Media
                 ffmpegFormat = "mp3";
                 ffmpegTimeoutSec = 45;
             }
-            else if (normalizedKind == "video")
+            else
             {
                 outExt = ".h264.mp4";
                 outMime = "video/mp4";
                 ffmpegFormat = "mp4";
                 ffmpegTimeoutSec = 180;
             }
-            else
-            {
-                return new MediaProxyResult(null, Error: $"Unsupported proxy kind: {normalizedKind}");
-            }
-
             string outPath = Path.Combine(_cacheDir, $"proxy_{hash}{outExt}");
             if (IsNonEmptyFile(outPath))
             {
@@ -209,37 +376,99 @@ namespace AnnaHub.Core.Media
                     string tmpSrc = $"{srcPath}.{Guid.NewGuid():N}.tmp";
                     try
                     {
-                        using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-                        req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
-                        using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-                        int statusCode = (int)resp.StatusCode;
-                        if (!resp.IsSuccessStatusCode)
+                        Uri current = uri;
+                        int redirects = 0;
+                        while (true)
                         {
-                            string errHeader = string.Empty;
-                            if (resp.Headers.TryGetValues("X-ErrNo", out var errs))
+                            await MediaUrlGuard.ValidateAsync(current, _options, ct).ConfigureAwait(false);
+                            using var req = new HttpRequestMessage(HttpMethod.Get, current);
+                            req.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0");
+                            using var resp = await _httpClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                            int statusCode = (int)resp.StatusCode;
+
+                            if (statusCode is 301 or 302 or 303 or 307 or 308)
                             {
-                                errHeader = $" X-ErrNo={string.Join(",", errs)}";
+                                Uri? location = resp.Headers.Location;
+                                if (location == null)
+                                {
+                                    return new MediaProxyResult(null, UpstreamStatusCode: statusCode, Error: "Upstream redirect has no Location header");
+                                }
+                                if (++redirects > 5)
+                                {
+                                    return new MediaProxyResult(null, UpstreamStatusCode: statusCode, Error: "Upstream redirected too many times");
+                                }
+                                current = location.IsAbsoluteUri ? location : new Uri(current, location);
+                                continue;
                             }
-                            bool needsRefresh = resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
-                            Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} HTTP {statusCode}{errHeader}: {uri.Host}{uri.AbsolutePath}");
-                            return new MediaProxyResult(null, NeedsRefresh: needsRefresh, UpstreamStatusCode: statusCode, Error: $"Upstream HTTP {statusCode}{errHeader}");
-                        }
 
-                        upstreamMime = resp.Content.Headers.ContentType?.MediaType;
-                        await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
-                        await using (var fs = File.Create(tmpSrc))
-                        {
-                            await netStream.CopyToAsync(fs, ct).ConfigureAwait(false);
-                        }
+                            if (!resp.IsSuccessStatusCode)
+                            {
+                                string errHeader = string.Empty;
+                                if (resp.Headers.TryGetValues("X-ErrNo", out var errs))
+                                {
+                                    errHeader = $" X-ErrNo={string.Join(",", errs)}";
+                                }
+                                bool needsRefresh = resp.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone;
+                                Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} HTTP {statusCode}{errHeader}: {current.Host}{current.AbsolutePath}");
+                                return new MediaProxyResult(null, NeedsRefresh: needsRefresh, UpstreamStatusCode: statusCode, Error: $"Upstream HTTP {statusCode}{errHeader}");
+                            }
 
-                        if (!IsNonEmptyFile(tmpSrc))
-                        {
-                            TryDeleteFile(tmpSrc);
-                            Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} returned empty body: {uri.Host}{uri.AbsolutePath}");
-                            return new MediaProxyResult(null, NeedsRefresh: true, Error: "Upstream returned empty body");
-                        }
+                            string? declaredMime = resp.Content.Headers.ContentType?.MediaType;
+                            if (!MediaFileInspector.IsDeclaredMimeAllowedForKind(normalizedKind, declaredMime))
+                            {
+                                return new MediaProxyResult(null, Rejected: true, Error: $"Upstream content type '{declaredMime}' is not allowed for {normalizedKind}");
+                            }
+                            long? contentLength = resp.Content.Headers.ContentLength;
+                            if (contentLength.HasValue && contentLength.Value > _options.MaxDownloadBytes)
+                            {
+                                return new MediaProxyResult(null, Rejected: true, Error: "Upstream media exceeds the configured download size limit");
+                            }
 
-                        File.Move(tmpSrc, srcPath, overwrite: true);
+                            long written = 0;
+                            byte[] buffer = new byte[81920];
+                            await using (var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+                            await using (var fs = new FileStream(tmpSrc, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+                            {
+                                int read;
+                                while ((read = await netStream.ReadAsync(buffer.AsMemory(0, buffer.Length), ct).ConfigureAwait(false)) > 0)
+                                {
+                                    written += read;
+                                    if (written > _options.MaxDownloadBytes)
+                                    {
+                                        fs.Close();
+                                        TryDeleteFile(tmpSrc);
+                                        return new MediaProxyResult(null, Rejected: true, Error: "Upstream media exceeds the configured download size limit");
+                                    }
+                                    await fs.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                                }
+                            }
+
+                            if (written == 0)
+                            {
+                                TryDeleteFile(tmpSrc);
+                                Console.WriteLine($"[MediaProxy] Upstream {normalizedKind} returned empty body: {current.Host}{current.AbsolutePath}");
+                                return new MediaProxyResult(null, NeedsRefresh: true, Error: "Upstream returned empty body");
+                            }
+
+                            byte[] header = ReadHeader(tmpSrc, 4096);
+                            string? detectedExt = MediaFileInspector.DetectExtension(header);
+                            if (detectedExt == null || !MediaFileInspector.ExtensionMatchesKind(detectedExt, normalizedKind))
+                            {
+                                TryDeleteFile(tmpSrc);
+                                return new MediaProxyResult(null, Rejected: true, Error: "Upstream content does not match the requested media kind");
+                            }
+
+                            upstreamMime = MediaFileInspector.GuessMimeType(detectedExt);
+                            File.Move(tmpSrc, srcPath, overwrite: true);
+                            break;
+                        }
+                    }
+                    catch (Exception ex) when (IsUrlRejected(ex))
+                    {
+                        TryDeleteFile(tmpSrc);
+                        string message = ex is MediaUrlRejectedException ? ex.Message : (ex.InnerException?.Message ?? ex.Message);
+                        Console.WriteLine($"[MediaProxy] Blocked upstream URL: {message}");
+                        return new MediaProxyResult(null, Error: "Upstream URL is not allowed: " + message, Rejected: true);
                     }
                     catch (Exception ex)
                     {
@@ -436,6 +665,13 @@ namespace AnnaHub.Core.Media
 
                 foreach (var fi in dir.EnumerateFiles())
                 {
+                    // Never treat internal dotfiles (such as the persisted signing key)
+                    // as cache entries: cleanup must not evict them as expired media.
+                    if (fi.Name.StartsWith(".", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
                     TimeSpan age = utcNow - fi.LastWriteTimeUtc;
                     if (fi.Name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
                     {
@@ -523,6 +759,15 @@ namespace AnnaHub.Core.Media
             if (string.IsNullOrWhiteSpace(value)) return "(no stderr)";
             string trimmed = value.Trim();
             return trimmed.Length > 400 ? trimmed.Substring(trimmed.Length - 400) : trimmed;
+        }
+
+        private static bool IsUrlRejected(Exception ex)
+        {
+            for (Exception? current = ex; current != null; current = current.InnerException)
+            {
+                if (current is MediaUrlRejectedException) return true;
+            }
+            return false;
         }
 
         private static async Task<(bool Ok, string Stderr)> TryRunFfmpegAsync(string args, CancellationToken ct)
