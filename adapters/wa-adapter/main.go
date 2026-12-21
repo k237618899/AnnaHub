@@ -198,12 +198,28 @@ func main() {
 	clientLog := waLog.Stdout("WA", "INFO", true)
 	client := whatsmeow.NewClient(deviceStore, clientLog)
 
+	httpClient := &http.Client{
+		Timeout: 60 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			prev := via[len(via)-1].URL
+			if !strings.EqualFold(req.URL.Scheme, prev.Scheme) ||
+				!strings.EqualFold(req.URL.Host, prev.Host) ||
+				!strings.HasPrefix(req.URL.Path, "/media/") {
+				req.Header.Del("X-Adapter-Token")
+			}
+			return nil
+		},
+	}
+
 	bridge := &Bridge{
 		wsURL:          wsURL,
 		httpBase:       httpBase,
 		adapterToken:   token,
 		client:         client,
-		httpClient:     &http.Client{Timeout: 60 * time.Second},
+		httpClient:     httpClient,
 		status:         "Connecting",
 		groupNames:     make(map[string]string),
 		pushNames:      make(map[string]string),
@@ -1331,30 +1347,42 @@ func (b *Bridge) handleSendMessage(ctx context.Context, call CallRequest) {
 }
 
 func (b *Bridge) fetchOutgoingMediaBytes(ctx context.Context, seg HubSegment) ([]byte, string, error) {
-	url := strings.TrimSpace(seg.Url)
-	if strings.HasPrefix(url, "base64://") {
-		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(url, "base64://"))
+	rawURL := strings.TrimSpace(seg.Url)
+	if strings.HasPrefix(rawURL, "base64://") {
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(rawURL, "base64://"))
 		return raw, seg.MimeType, err
 	}
-	isHubLocal := false
-	if strings.HasPrefix(url, "/") {
-		url = b.httpBase + url
-		isHubLocal = true
-	} else if b.httpBase != "" && strings.HasPrefix(url, b.httpBase+"/") {
-		isHubLocal = true
+	if strings.HasPrefix(rawURL, "//") {
+		return nil, "", fmt.Errorf("protocol-relative media URL not allowed")
 	}
-	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-		raw, err := base64.StdEncoding.DecodeString(url)
+	targetURL := rawURL
+	if strings.HasPrefix(targetURL, "/") {
+		targetURL = b.httpBase + targetURL
+	}
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		raw, err := base64.StdEncoding.DecodeString(targetURL)
 		if err == nil && len(raw) > 0 {
 			return raw, seg.MimeType, nil
 		}
 		return nil, "", fmt.Errorf("unsupported media URL")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	parsedTarget, err := url.Parse(targetURL)
 	if err != nil {
 		return nil, "", err
 	}
-	if isHubLocal && strings.TrimSpace(b.adapterToken) != "" {
+	isHubMediaLocal := false
+	if b.httpBase != "" {
+		if parsedBase, err := url.Parse(b.httpBase); err == nil {
+			isHubMediaLocal = strings.EqualFold(parsedTarget.Scheme, parsedBase.Scheme) &&
+				strings.EqualFold(parsedTarget.Host, parsedBase.Host) &&
+				strings.HasPrefix(parsedTarget.Path, "/media/")
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedTarget.String(), nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if isHubMediaLocal && strings.TrimSpace(b.adapterToken) != "" {
 		req.Header.Set("X-Adapter-Token", strings.TrimSpace(b.adapterToken))
 	}
 	resp, err := b.httpClient.Do(req)

@@ -20,16 +20,70 @@ namespace AnnaHub.Core.Storage
             _dataSource = dataSource ?? throw new ArgumentNullException(nameof(dataSource));
         }
 
-        public static string BuildChatKey(string platform, string chatId) => $"{platform}:{chatId}";
+        public static string BuildChatKey(string platform, string chatId) => $"{StripNul(platform)}:{StripNul(chatId)}";
 
         internal static string StripNul(string? value)
             => string.IsNullOrEmpty(value) ? string.Empty : value.Replace("\0", string.Empty);
 
-        internal static string StripJsonNul(string json)
-            => string.IsNullOrEmpty(json) ? "[]" : json.Replace("\\u0000", string.Empty).Replace("\0", string.Empty);
+        /// <summary>
+        /// Strips raw NUL bytes and JSON-escaped \u0000 sequences without corrupting
+        /// literal user text "\u0000" (serialized as \\u0000 with an odd backslash run).
+        /// </summary>
+        public static string StripJsonNul(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return "[]";
+            if (!json.Contains('\0') && !json.Contains("\\u0000", StringComparison.OrdinalIgnoreCase))
+            {
+                return json;
+            }
+
+            var sb = new StringBuilder(json.Length);
+            int i = 0;
+            while (i < json.Length)
+            {
+                char ch = json[i];
+                if (ch == '\0')
+                {
+                    i++;
+                    continue;
+                }
+
+                if (ch == '\\')
+                {
+                    int runEnd = i;
+                    while (runEnd < json.Length && json[runEnd] == '\\')
+                    {
+                        runEnd++;
+                    }
+                    int runLen = runEnd - i;
+                    bool isUnicodeNul = runEnd + 5 <= json.Length &&
+                                        (json[runEnd] == 'u' || json[runEnd] == 'U') &&
+                                        json[runEnd + 1] == '0' &&
+                                        json[runEnd + 2] == '0' &&
+                                        json[runEnd + 3] == '0' &&
+                                        json[runEnd + 4] == '0';
+                    if (isUnicodeNul && (runLen % 2 == 1))
+                    {
+                        // Keep any preceding paired backslashes, drop only the unescaped \u0000 token.
+                        sb.Append('\\', runLen - 1);
+                        i = runEnd + 5;
+                        continue;
+                    }
+
+                    sb.Append('\\', runLen);
+                    i = runEnd;
+                    continue;
+                }
+
+                sb.Append(ch);
+                i++;
+            }
+
+            return sb.ToString();
+        }
 
         public static string BuildMessageKey(string platform, string chatId, string messageId) =>
-            $"{platform}:{chatId}:{messageId}";
+            $"{StripNul(platform)}:{StripNul(chatId)}:{StripNul(messageId)}";
 
         public static string EncodeChatCursor(bool isPinned, long lastMsgMs, string chatKey)
         {
@@ -352,7 +406,7 @@ namespace AnnaHub.Core.Storage
             await using var cmd = new NpgsqlCommand(sql, conn);
             cmd.Parameters.AddWithValue("old_key", oldKey);
             cmd.Parameters.AddWithValue("new_key", newKey);
-            cmd.Parameters.AddWithValue("new_message_id", newMessageId);
+            cmd.Parameters.AddWithValue("new_message_id", StripNul(newMessageId));
             cmd.Parameters.AddWithValue("new_timestamp", (object?)newTimestamp ?? DBNull.Value);
 
             int rows = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -391,9 +445,9 @@ namespace AnnaHub.Core.Storage
             await using var cmd = _dataSource.CreateCommand(sql);
             cmd.Parameters.AddWithValue("message_key", messageKey);
             cmd.Parameters.AddWithValue("chat_key", chatKey);
-            cmd.Parameters.AddWithValue("platform", message.Platform ?? string.Empty);
-            cmd.Parameters.AddWithValue("chat_id", message.ChatId ?? string.Empty);
-            cmd.Parameters.AddWithValue("message_id", message.MessageId ?? string.Empty);
+            cmd.Parameters.AddWithValue("platform", StripNul(message.Platform));
+            cmd.Parameters.AddWithValue("chat_id", StripNul(message.ChatId));
+            cmd.Parameters.AddWithValue("message_id", StripNul(message.MessageId));
             cmd.Parameters.AddWithValue("sender_id", StripNul(message.SenderId));
             cmd.Parameters.AddWithValue("sender_name", StripNul(message.SenderName));
             cmd.Parameters.AddWithValue("sender_avatar_url", StripNul(message.SenderAvatarUrl));
@@ -557,13 +611,15 @@ namespace AnnaHub.Core.Storage
             foreach (var c in contacts)
             {
                 await using var cmd = new NpgsqlCommand(sql, conn, tx);
-                cmd.Parameters.AddWithValue("contact_key", $"{platform}:{c.UserId}");
-                cmd.Parameters.AddWithValue("platform", platform);
-                cmd.Parameters.AddWithValue("user_id", c.UserId ?? string.Empty);
-                cmd.Parameters.AddWithValue("display_name", c.DisplayName ?? string.Empty);
-                cmd.Parameters.AddWithValue("remark", c.Remark ?? string.Empty);
-                cmd.Parameters.AddWithValue("avatar_url", c.AvatarUrl ?? string.Empty);
-                cmd.Parameters.AddWithValue("category_name", c.CategoryName ?? string.Empty);
+                string cleanPlatform = StripNul(platform);
+                string cleanUserId = StripNul(c.UserId);
+                cmd.Parameters.AddWithValue("contact_key", $"{cleanPlatform}:{cleanUserId}");
+                cmd.Parameters.AddWithValue("platform", cleanPlatform);
+                cmd.Parameters.AddWithValue("user_id", cleanUserId);
+                cmd.Parameters.AddWithValue("display_name", StripNul(c.DisplayName));
+                cmd.Parameters.AddWithValue("remark", StripNul(c.Remark));
+                cmd.Parameters.AddWithValue("avatar_url", StripNul(c.AvatarUrl));
+                cmd.Parameters.AddWithValue("category_name", StripNul(c.CategoryName));
                 cmd.Parameters.AddWithValue("category_order", c.CategoryOrder);
                 cmd.Parameters.AddWithValue("updated_at_ms", nowMs);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -634,11 +690,13 @@ namespace AnnaHub.Core.Storage
             foreach (var g in groups)
             {
                 await using var cmd = new NpgsqlCommand(sql, conn, tx);
-                cmd.Parameters.AddWithValue("group_key", $"{platform}:{g.GroupId}");
-                cmd.Parameters.AddWithValue("platform", platform);
-                cmd.Parameters.AddWithValue("group_id", g.GroupId ?? string.Empty);
-                cmd.Parameters.AddWithValue("name", g.Name ?? string.Empty);
-                cmd.Parameters.AddWithValue("avatar_url", g.AvatarUrl ?? string.Empty);
+                string cleanPlatform = StripNul(platform);
+                string cleanGroupId = StripNul(g.GroupId);
+                cmd.Parameters.AddWithValue("group_key", $"{cleanPlatform}:{cleanGroupId}");
+                cmd.Parameters.AddWithValue("platform", cleanPlatform);
+                cmd.Parameters.AddWithValue("group_id", cleanGroupId);
+                cmd.Parameters.AddWithValue("name", StripNul(g.Name));
+                cmd.Parameters.AddWithValue("avatar_url", StripNul(g.AvatarUrl));
                 cmd.Parameters.AddWithValue("member_count", g.MemberCount);
                 cmd.Parameters.AddWithValue("updated_at_ms", nowMs);
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);

@@ -422,6 +422,100 @@ namespace AnnaHub.Tests
             public Task<WebSocket> AcceptAsync(WebSocketAcceptContext context) => throw new InvalidOperationException("Should not accept");
         }
 
+        [Fact]
+        public void PgHubRepository_StripJsonNul_PreservesEscapedLiteralBackslashU0000AndNormalizesKeys()
+        {
+            Assert.Equal("qq:group:123", PgHubRepository.BuildChatKey("q\0q", "group:12\03"));
+            Assert.Equal("qq:group:123:msg1", PgHubRepository.BuildMessageKey("q\0q", "group:123", "ms\0g1"));
+
+            // Raw NUL byte stripped
+            Assert.Equal("[\"ab\"]", PgHubRepository.StripJsonNul("[\"a\0b\"]"));
+            // JSON \u0000 escape stripped
+            Assert.Equal("[\"ab\"]", PgHubRepository.StripJsonNul("[\"a\\u0000b\"]"));
+            // Literal text "\u0000" (serialized as \\u0000) MUST stay intact and valid JSON
+            string escapedLiteral = "[\"a\\\\u0000b\"]";
+            string strippedEscaped = PgHubRepository.StripJsonNul(escapedLiteral);
+            Assert.Equal(escapedLiteral, strippedEscaped);
+            Assert.Equal("a\\u0000b", JArray.Parse(strippedEscaped)[0]!.Value<string>());
+            // Three backslashes + u0000 -> keep one literal backslash (two JSON backslashes), drop \u0000
+            string triple = "[\"a\\\\\\u0000b\"]";
+            string strippedTriple = PgHubRepository.StripJsonNul(triple);
+            Assert.Equal("[\"a\\\\b\"]", strippedTriple);
+            Assert.Equal("a\\b", JArray.Parse(strippedTriple)[0]!.Value<string>());
+        }
+
+        [Fact]
+        public void MediaProxyService_RelativeMediaPathParsesWhileFileUriIsRejected()
+        {
+            Assert.True(MediaProxyService.TryExtractLocalMediaId("/media/abc123.jpg?token=sig1", out string id, out string? tok));
+            Assert.Equal("abc123.jpg", id);
+            Assert.Equal("sig1", tok);
+            Assert.False(MediaProxyService.TryExtractLocalMediaId("file:///media/abc123.jpg?token=sig1", out _, out _));
+            Assert.False(LocalOutgoingMediaResolver.IsLocalHubMediaCandidate("file:///media/proxy/image?url=https://x.test/a.jpg", allowedHubOrigin: null));
+            Assert.True(LocalOutgoingMediaResolver.IsLocalHubMediaCandidate("/media/proxy/image?url=https://x.test/a.jpg", allowedHubOrigin: null));
+        }
+
+        [Fact]
+        public async Task GetMediaEndpoint_AcceptsAdapterTokenWithValidHmacAndFailsClosedOtherwise()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-media-get-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                var proxy = new MediaProxyService(tempDir, signingSecret: "test-media-secret");
+                using var ms = new MemoryStream(Png(1, 2, 3, 4));
+                var (mediaId, signedUrl) = await proxy.SaveUploadAsync(ms, "ok.png", "image/png");
+
+                await using var app = await StartMediaGetAppAsync(proxy, clientToken: null, adapterToken: "adp-secret");
+                using var http = new HttpClient { BaseAddress = new Uri(app.Url) };
+
+                // No token -> 401
+                Assert.Equal(HttpStatusCode.Unauthorized, (await http.GetAsync(signedUrl)).StatusCode);
+
+                // Valid X-Adapter-Token + bad HMAC -> 401
+                using (var badHmac = new HttpRequestMessage(HttpMethod.Get, $"/media/{mediaId}?token=deadbeef"))
+                {
+                    badHmac.Headers.Add("X-Adapter-Token", "adp-secret");
+                    Assert.Equal(HttpStatusCode.Unauthorized, (await http.SendAsync(badHmac)).StatusCode);
+                }
+
+                // Valid X-Adapter-Token + valid HMAC -> 200
+                using (var okReq = new HttpRequestMessage(HttpMethod.Get, signedUrl))
+                {
+                    okReq.Headers.Add("X-Adapter-Token", "adp-secret");
+                    var okResp = await http.SendAsync(okReq);
+                    Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+                }
+
+                // Neither token configured -> 503
+                await using var closedApp = await StartMediaGetAppAsync(proxy, clientToken: null, adapterToken: null);
+                using var closedHttp = new HttpClient { BaseAddress = new Uri(closedApp.Url) };
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, (await closedHttp.GetAsync(signedUrl)).StatusCode);
+            }
+            finally
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        private static async Task<RunningTestApp> StartMediaGetAppAsync(MediaProxyService proxy, string? clientToken, string? adapterToken)
+        {
+            var builder = WebApplication.CreateBuilder(Array.Empty<string>());
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            var dict = new Dictionary<string, string?>();
+            if (clientToken != null) dict["Hub:ClientToken"] = clientToken;
+            if (adapterToken != null) dict["Hub:AdapterToken"] = adapterToken;
+            builder.Configuration.AddInMemoryCollection(dict);
+            builder.Services.AddSingleton(proxy);
+            builder.Services.AddSingleton<IHubMediaStore>(proxy);
+            builder.Services.AddSingleton<IHubRepository>(new StubRepo());
+            builder.Services.AddSingleton<HubRouterService>();
+            var app = builder.Build();
+            app.MapMediaEndpoints();
+            await app.StartAsync();
+            return new RunningTestApp(app, app.Urls.First());
+        }
+
         private sealed class StubRepo : IHubRepository
         {
             public Task InitializeAsync(CancellationToken ct = default) => Task.CompletedTask;

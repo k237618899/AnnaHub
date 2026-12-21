@@ -92,14 +92,14 @@ namespace AnnaHub.Server.Endpoints
                 MediaProxyService mediaService,
                 IConfiguration config) =>
             {
-                bool clientAuthorized = MediaAccessAuth.IsClientTokenConfigured(config) &&
-                                        MediaAccessAuth.HasValidClientAccess(context, config);
-                bool adapterAuthorized = MediaAccessAuth.IsAdapterTokenConfigured(config) &&
-                                         MediaAccessAuth.HasValidAdapterAccess(context, config);
-                if (!MediaAccessAuth.IsClientTokenConfigured(config) && !MediaAccessAuth.IsAdapterTokenConfigured(config))
+                bool clientConfigured = MediaAccessAuth.IsClientTokenConfigured(config);
+                bool adapterConfigured = MediaAccessAuth.IsAdapterTokenConfigured(config);
+                if (!clientConfigured && !adapterConfigured)
                 {
-                    return Results.Json(new { error = "Media access is disabled: Hub:ClientToken / ANNAHUB_CLIENT_TOKEN is not configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
+                    return Results.Json(new { error = "Media access is disabled: neither Hub:ClientToken/ANNAHUB_CLIENT_TOKEN nor Hub:AdapterToken/ANNAHUB_ADAPTER_TOKEN is configured" }, statusCode: StatusCodes.Status503ServiceUnavailable);
                 }
+                bool clientAuthorized = clientConfigured && MediaAccessAuth.HasValidClientAccess(context, config);
+                bool adapterAuthorized = adapterConfigured && MediaAccessAuth.HasValidAdapterAccess(context, config);
                 if (!clientAuthorized && !adapterAuthorized)
                 {
                     return Results.Json(new { error = "Valid Hub client or adapter token is required" }, statusCode: StatusCodes.Status401Unauthorized);
