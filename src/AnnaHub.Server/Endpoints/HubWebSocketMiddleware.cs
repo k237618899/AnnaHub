@@ -31,10 +31,6 @@ namespace AnnaHub.Server.Endpoints
                 string? provided = ExtractBearerOrQueryToken(context);
                 if (!string.Equals(provided, expectedToken, StringComparison.Ordinal))
                 {
-                    string auth = context.Request.Headers["Authorization"].ToString();
-                    bool hasQuery = context.Request.Query.ContainsKey("access_token");
-                    Console.Error.WriteLine(
-                        $"[ws-auth] rejected len={provided?.Length ?? 0} auth={auth.Length} bearerPrefix={auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)} query={hasQuery} match={string.Equals(provided, expectedToken, StringComparison.Ordinal)}");
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     return;
                 }

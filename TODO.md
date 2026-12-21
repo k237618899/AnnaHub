@@ -13,6 +13,15 @@
   - [x] 透過 `BuildHistorySyncRequest` 支援 `ON_DEMAND` 按需補拉舊訊息。
 - [x] **媒體代理與 GPU 轉碼**：支援 `h264_nvenc`（Quadro P400 / CUDA）自動偵測與 `libx264` CPU 自動回退、per-hash 鎖與原子寫入、QQ `rkey` 過期自動刷新、本機 `/media/` 防套娃代理，以及 TTL / LRU 快取自動清理。
 - [x] **單元測試**：修復 `AdminSecurityTests` 與 `TeamsAndMediaTests`，`AnnaHub.Tests` **18/18** 全數通過。
+- [x] **媒體存取安全（2026-12-21）**：
+  - [x] `/ws`、`/media/*` 與 `/media/upload` 依用途分離客戶端／Sidecar 權杖；未配置時 fail-closed（端點回 503，不允許空權杖冒充認證）。
+  - [x] 媒體下載使用 HMAC 簽名 URL；簽章金鑰可明示設定，未設定時以持久化 volume 的隨機金鑰為預設。
+  - [x] 客戶端只對同源 Hub 媒體附加 `access_token`，不洩漏給第三方媒體來源；Sidecar 上傳／內部連線帶 `X-Adapter-Token`。
+- [x] **WhatsApp 歷史與頭像（2026-12-21）**：
+  - [x] 聯絡人與群組頭像同步、代理與持久化快取。
+  - [x] 初次歷史同步以外的舊圖片／影片，在開啟時透過 sidecar 按需補抓、解密、上傳並快取（記憶體 LRU，重啟後可重新取得）。
+  - [x] 歷史補拉回傳 `complete`／`retryable`／`error` 狀態，客戶端可區分重試與永久錯誤，不再把逾時或未完成當成空歷史。
+  - [x] 補上 `media.resolve`／`file.resolve` 支援與對應測試；wa-adapter 的 Docker build context 補齊所有 Go 原始檔與 `go.sum`。
 
 ---
 
@@ -20,10 +29,10 @@
 
 - [ ] **LINE Sidecar（`adapters/line-adapter`）**：使用 Rust + `line-rs` 接入 `/internal/adapter`，支援 QR / PIN 配對、聯絡人與群組同步。
 - [ ] **WhatsApp 進階功能**：
-  - [ ] 頭像代理（`/media/avatar/...`）抓取與快取。
-  - [ ] 舊歷史訊息的圖片/影片在點開時按需補抓解密（而非僅依賴首次同步）。
-  - [ ] 支援更完整的 `ON_DEMAND` 進度回饋與逾時重試。
+  - [ ] 開機後首次點開舊歷史媒體仍需等待記憶體 LRU 重新同步；可評估跨重啟的持久化索引或預取策略。
+  - [ ] 將 `ON_DEMAND` 的進度百分比與更細緻的 ETA 回饋延伸到管理後台。
+  - [ ] 補強弱網的手機實測矩陣（Wi-Fi 休眠、STUN 換埠、長時背景連線）。
 - [ ] **安全性與維運強化**：
   - [ ] `/setup` 反向代理 HTTPS + Passkey 完整部署範例文件。
-  - [ ] `/media/{mediaId}` token 過期或強制驗證選項。
+  - [ ] 短時效／可撤銷的簽章 URL 選項（目前為長期金鑰 HMAC + 客戶端權杖雙層保護）。
 - [ ] **GitHub Actions CI**：自動執行 `dotnet test` 與 `wa-adapter` Go 編譯檢查。

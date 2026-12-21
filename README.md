@@ -104,8 +104,8 @@ docker compose --profile whatsapp up -d --build
 | `ADMIN_PASSWORD` | _(空)_ | `/setup` 後台初始化管理員密碼 |
 | `ANNAHUB_SESSION_SECRET` | _(自動產生)_ | 後台登入 Cookie 簽章金鑰 |
 | `ANNAHUB_SECRET_KEY` | `annahub-dev-secret-key-change-me` | 加密資料庫內 Adapter 設定的金鑰（務必固定） |
-| `ANNAHUB_CLIENT_TOKEN` | _(空)_ | 客戶端存取 `/ws` 與 `/media` 的共用權杖；未設定時媒體端點回 `503`（`/ws` 仍依原設計不強制） |
-| `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` 與 `/media/upload` 的 Sidecar 共用權杖；上傳端點未設定時回 `503`，WhatsApp 上傳必須設定 |
+| `ANNAHUB_CLIENT_TOKEN` | _(空)_ | 客戶端存取 `/ws` 與 `/media` 的共用權杖；未設定時媒體端點回 `503`，`/ws` 仍在未配置時相容放行，配置後要求 `Authorization: Bearer` 或 `access_token` 查詢參數 |
+| `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` 與 `/media/upload` 的 Sidecar 共用權杖；未設定時回 `503`，WhatsApp 上傳必須設定 |
 | `ANNAHUB_MEDIA_SECRET` | _(自動產生並持久化)_ | `/media/{id}?token=...` 簽章金鑰；未設定時在 `media-cache/.media-signing-key` 產生隨機金鑰 |
 | `ANNAHUB_HWACCEL` | `auto` | 影片轉碼硬體加速模式：`auto`、`nvenc`、`cpu` |
 | `ANNAHUB_MEDIA_CACHE_MAX_MB` | `512` | `/app/media-cache` LRU 容量上限（MB） |
@@ -125,7 +125,7 @@ AnnaHub/
 ├── adapters/
 │   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
 ├── tests/
-│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 34 項全數通過）
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 34 項全數通過，涵蓋媒體安全、路由去重與合約序列化）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
 
