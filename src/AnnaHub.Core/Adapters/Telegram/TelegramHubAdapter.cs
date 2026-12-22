@@ -840,9 +840,12 @@ namespace AnnaHub.Core.Adapters.Telegram
             if (updates is UpdateShortMessage usm)
             {
                 bool isOut = usm.flags.HasFlag(UpdateShortMessage.Flags.out_);
+                long senderUid = isOut ? (_client?.UserId ?? 0) : usm.user_id;
                 string chatId = FormatUserChatId(usm.user_id);
-                string senderId = isOut ? (SelfId ?? FormatUserChatId(_client?.UserId ?? 0)) : FormatUserChatId(usm.user_id);
-                string senderName = ResolveSenderName(isOut ? (_client?.UserId ?? 0) : usm.user_id, senderId);
+                string senderId = isOut ? (SelfId ?? FormatUserChatId(senderUid)) : FormatUserChatId(usm.user_id);
+                string senderName = ResolveSenderName(senderUid, senderId);
+                string senderAvatar = GetCachedAvatarUrl(senderId);
+                if (string.IsNullOrEmpty(senderAvatar)) QueueSenderAvatarIfMissing(senderUid, senderId);
                 var dto = new HubMessageDto
                 {
                     Platform = Platform,
@@ -850,6 +853,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                     MessageId = FormatMessageId(usm.id),
                     SenderId = senderId,
                     SenderName = senderName,
+                    SenderAvatarUrl = senderAvatar,
                     Timestamp = ToUnixMs(usm.date),
                     ReplyToMessageId = usm.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty,
                     IsOutgoing = isOut,
@@ -864,6 +868,8 @@ namespace AnnaHub.Core.Adapters.Telegram
                 bool isOut = uscm.flags.HasFlag(UpdateShortChatMessage.Flags.out_);
                 string chatId = FormatGroupChatId(uscm.chat_id);
                 string senderId = FormatUserChatId(uscm.from_id);
+                string senderAvatar = GetCachedAvatarUrl(senderId);
+                if (string.IsNullOrEmpty(senderAvatar)) QueueSenderAvatarIfMissing(uscm.from_id, senderId);
                 var dto = new HubMessageDto
                 {
                     Platform = Platform,
@@ -871,6 +877,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                     MessageId = FormatMessageId(uscm.id),
                     SenderId = senderId,
                     SenderName = ResolveSenderName(uscm.from_id, senderId),
+                    SenderAvatarUrl = senderAvatar,
                     Timestamp = ToUnixMs(uscm.date),
                     ReplyToMessageId = uscm.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty,
                     IsOutgoing = isOut,
@@ -1342,6 +1349,49 @@ namespace AnnaHub.Core.Adapters.Telegram
             return null;
         }
 
+        public async Task<HubMessageDto?> FetchMessageAsync(string chatId, string messageId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(chatId) || !TryParseMessageId(messageId, out int tgMessageId))
+            {
+                return null;
+            }
+
+            var client = RequireConnectedClient();
+            if (!TryParseChatId(chatId, out string kind, out long peerId))
+            {
+                return null;
+            }
+
+            Messages_MessagesBase? result;
+            if (kind == "channel")
+            {
+                if (!_chats.TryGetValue(peerId, out var cb) || cb is not Channel ch)
+                {
+                    return null;
+                }
+                result = await client.Channels_GetMessages(
+                    new InputChannel(ch.id, ch.access_hash),
+                    new InputMessage[] { new InputMessageID { id = tgMessageId } }).ConfigureAwait(false);
+            }
+            else
+            {
+                result = await client.Messages_GetMessages(
+                    new InputMessage[] { new InputMessageID { id = tgMessageId } }).ConfigureAwait(false);
+            }
+
+            if (result == null) return null;
+            result.CollectUsersChats(_users, _chats);
+            var msg = result.Messages?.OfType<Message>().FirstOrDefault(m => m.id == tgMessageId);
+            if (msg == null) return null;
+
+            var dto = await MapMessageAsync(msg, emitMediaDownload: true, ct).ConfigureAwait(false);
+            if (dto != null)
+            {
+                dto.ChatId = chatId;
+            }
+            return dto;
+        }
+
         public async Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(resourceId)) return null;
@@ -1420,6 +1470,11 @@ namespace AnnaHub.Core.Adapters.Telegram
 
             string senderId = senderUserId > 0 ? FormatUserChatId(senderUserId) : chatId;
             string senderName = ResolveSenderName(senderUserId, senderId);
+            string senderAvatar = GetCachedAvatarUrl(senderId);
+            if (string.IsNullOrEmpty(senderAvatar) && senderUserId > 0)
+            {
+                QueueSenderAvatarIfMissing(senderUserId, senderId);
+            }
             string replyTo = msg.reply_to is MessageReplyHeader r ? FormatMessageId(r.reply_to_msg_id) : string.Empty;
 
             var segments = new List<HubSegmentDto>();
@@ -1449,6 +1504,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 MessageId = FormatMessageId(msg.id),
                 SenderId = senderId,
                 SenderName = senderName,
+                SenderAvatarUrl = senderAvatar,
                 Timestamp = ToUnixMs(msg.date),
                 ReplyToMessageId = replyTo,
                 IsOutgoing = isOutgoing,
@@ -1525,6 +1581,7 @@ namespace AnnaHub.Core.Adapters.Telegram
 
                 string? url = null;
                 bool shouldAutoDownload = emitMediaDownload &&
+                    !isVideo &&
                     doc.size > 0 &&
                     doc.size <= MaxAutoDownloadBytes &&
                     !(isSticker && !string.Equals(mime, "image/webp", StringComparison.OrdinalIgnoreCase));
@@ -1581,7 +1638,15 @@ namespace AnnaHub.Core.Adapters.Telegram
                 if (bytes == null || bytes.Length == 0) return null;
 
                 await using var ms = new MemoryStream(bytes, writable: false);
-                var (_, url) = await _mediaProxy.SaveUploadAsync(ms, mediaRef.FileName, mediaRef.MimeType, ct).ConfigureAwait(false);
+                bool isImage = mediaRef.MimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+                bool isVideo = mediaRef.MimeType.StartsWith("video/", StringComparison.OrdinalIgnoreCase);
+                var (_, url) = await _mediaProxy.SaveUploadAsync(
+                    ms,
+                    mediaRef.FileName,
+                    mediaRef.MimeType,
+                    ct,
+                    compressImage1024: isImage,
+                    transcodeVideo540p: isVideo).ConfigureAwait(false);
                 _cachedMediaUrls[refId] = url;
                 return url;
             }
@@ -1678,6 +1743,53 @@ namespace AnnaHub.Core.Adapters.Telegram
             _ => string.Empty
         };
 
+        private void QueueSenderAvatarIfMissing(long userId, string senderId)
+        {
+            if (userId <= 0 || string.IsNullOrEmpty(senderId) || _mediaProxy == null) return;
+            if (_avatarUrlCache.ContainsKey(senderId)) return;
+            if (!_users.TryGetValue(userId, out var user)) return;
+            var client = _client;
+            if (client == null || _status != AdapterStatus.Connected) return;
+            if (!_avatarInFlight.TryAdd(senderId, 1)) return;
+
+            var bgCt = _cts?.Token ?? CancellationToken.None;
+            _ = Task.Run(async () =>
+            {
+                bool acquired = false;
+                try
+                {
+                    await _avatarSemaphore.WaitAsync(bgCt).ConfigureAwait(false);
+                    acquired = true;
+                    if (bgCt.IsCancellationRequested || _status != AdapterStatus.Connected || !ReferenceEquals(_client, client))
+                    {
+                        return;
+                    }
+                    if (_avatarUrlCache.ContainsKey(senderId)) return;
+
+                    using var ms = new MemoryStream();
+                    await client.DownloadProfilePhotoAsync(user, ms, big: false).ConfigureAwait(false);
+                    if (ms.Length == 0)
+                    {
+                        _avatarUrlCache[senderId] = string.Empty;
+                        return;
+                    }
+
+                    ms.Position = 0;
+                    string safeName = $"tg_avatar_{senderId.Replace(':', '_')}.jpg";
+                    var (_, url) = await _mediaProxy.SaveUploadAsync(ms, safeName, "image/jpeg", bgCt, persistent: true).ConfigureAwait(false);
+                    _avatarUrlCache[senderId] = url;
+                }
+                catch
+                {
+                }
+                finally
+                {
+                    if (acquired) _avatarSemaphore.Release();
+                    _avatarInFlight.TryRemove(senderId, out _);
+                }
+            }, CancellationToken.None);
+        }
+
         private string GetCachedAvatarUrl(string? peerKey)
         {
             if (string.IsNullOrEmpty(peerKey)) return string.Empty;
@@ -1755,7 +1867,7 @@ namespace AnnaHub.Core.Adapters.Telegram
 
                         ms.Position = 0;
                         string safeName = $"tg_avatar_{item.ChatId.Replace(':', '_')}.jpg";
-                        var (_, url) = await _mediaProxy.SaveUploadAsync(ms, safeName, "image/jpeg", ct).ConfigureAwait(false);
+                        var (_, url) = await _mediaProxy.SaveUploadAsync(ms, safeName, "image/jpeg", ct, persistent: true).ConfigureAwait(false);
                         _avatarUrlCache[item.ChatId] = url;
 
                         existingMap.TryGetValue(item.ChatId, out var existing);

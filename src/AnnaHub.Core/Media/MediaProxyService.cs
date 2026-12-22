@@ -212,7 +212,10 @@ namespace AnnaHub.Core.Media
             string? fileName,
             string? mimeType,
             CancellationToken ct = default,
-            long? maxBytesOverride = null)
+            long? maxBytesOverride = null,
+            bool persistent = false,
+            bool compressImage1024 = false,
+            bool transcodeVideo540p = false)
         {
             long maxBytes = maxBytesOverride ?? _options.MaxUploadBytes;
             string tmpPath = Path.Combine(_cacheDir, $".upload-{Guid.NewGuid():N}.tmp");
@@ -241,9 +244,56 @@ namespace AnnaHub.Core.Media
 
                 byte[] header = ReadHeader(tmpPath, 4096);
                 string ext = MediaFileInspector.ResolveUploadExtension(header, mimeType, fileName);
-                string mediaId = $"{Guid.NewGuid():N}{ext}";
+                string prefix = persistent ? "avatar_" : string.Empty;
+                string mediaId = $"{prefix}{Guid.NewGuid():N}{ext}";
                 string targetPath = Path.Combine(_cacheDir, mediaId);
-                File.Move(tmpPath, targetPath, overwrite: false);
+
+                if (transcodeVideo540p && !persistent)
+                {
+                    string mp4Id = $"{Guid.NewGuid():N}.mp4";
+                    string mp4Target = Path.Combine(_cacheDir, mp4Id);
+                    var (ok, _) = await TranscodeVideoWithFallbackAsync(tmpPath, mp4Target, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);
+                    if (ok && IsNonEmptyFile(mp4Target))
+                    {
+                        TryDeleteFile(tmpPath);
+                        mediaId = mp4Id;
+                        targetPath = mp4Target;
+                    }
+                    else
+                    {
+                        File.Move(tmpPath, targetPath, overwrite: false);
+                    }
+                }
+                else if (compressImage1024 && !persistent && total > 40 * 1024 &&
+                         (string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ext, ".webp", StringComparison.OrdinalIgnoreCase)))
+                {
+                    string jpgId = $"{Guid.NewGuid():N}.jpg";
+                    string jpgTarget = Path.Combine(_cacheDir, jpgId);
+                    bool compressed = await TryCompressImage1024Async(tmpPath, jpgTarget, total, ct).ConfigureAwait(false);
+                    if (compressed && IsNonEmptyFile(jpgTarget))
+                    {
+                        TryDeleteFile(tmpPath);
+                        mediaId = jpgId;
+                        targetPath = jpgTarget;
+                    }
+                    else
+                    {
+                        TryDeleteFile(jpgTarget);
+                        File.Move(tmpPath, targetPath, overwrite: false);
+                    }
+                }
+                else
+                {
+                    File.Move(tmpPath, targetPath, overwrite: false);
+                }
+
+                if (!persistent)
+                {
+                    MaybeCleanupCache(force: false);
+                }
 
                 string token = CreateToken(mediaId);
                 return (mediaId, $"/media/{mediaId}?token={token}");
@@ -252,6 +302,36 @@ namespace AnnaHub.Core.Media
             {
                 TryDeleteFile(tmpPath);
                 throw;
+            }
+        }
+
+        private static async Task<bool> TryCompressImage1024Async(
+            string srcPath,
+            string outPath,
+            long originalBytes,
+            CancellationToken ct)
+        {
+            string tmpOut = $"{outPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                string args = $"-y -i \"{srcPath}\" -vf \"scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease\" -frames:v 1 -q:v 4 -f image2 \"{tmpOut}\"";
+                var (ok, _) = await TryRunFfmpegAsync(args, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                if (ok && IsNonEmptyFile(tmpOut))
+                {
+                    long newBytes = new FileInfo(tmpOut).Length;
+                    if (newBytes > 0 && newBytes < originalBytes)
+                    {
+                        File.Move(tmpOut, outPath, overwrite: true);
+                        return true;
+                    }
+                }
+                TryDeleteFile(tmpOut);
+                return false;
+            }
+            catch
+            {
+                TryDeleteFile(tmpOut);
+                return false;
             }
         }
 
@@ -553,8 +633,8 @@ namespace AnnaHub.Core.Media
             int ffmpegTimeoutSec;
             if (normalizedKind == "image")
             {
-                int w = width is > 0 and <= 2048 ? width.Value : 0;
-                outExt = w > 0 ? $".w{w}.jpg" : ".jpg";
+                int w = width is > 0 and <= 2048 ? width.Value : 1024;
+                outExt = $".w{w}.jpg";
                 outMime = "image/jpeg";
                 ffmpegFormat = "mjpeg";
                 ffmpegTimeoutSec = 45;
@@ -811,7 +891,7 @@ namespace AnnaHub.Core.Media
             TimeSpan timeout,
             CancellationToken ct)
         {
-            const string scaleFilter = "scale='min(720,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
+            const string scaleFilter = "scale='min(960,iw)':'min(540,ih)':force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2";
             bool useNvenc = await IsNvencAvailableAsync(ct).ConfigureAwait(false);
 
             if (useNvenc)
@@ -820,7 +900,7 @@ namespace AnnaHub.Core.Media
                 var sw = Stopwatch.StartNew();
                 try
                 {
-                    string nvencArgs = $"-y -hwaccel cuda -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v h264_nvenc -preset p3 -rc vbr -cq 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpGpu}\"";
+                    string nvencArgs = $"-y -hwaccel cuda -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v h264_nvenc -preset p3 -rc vbr -cq 28 -maxrate 900k -bufsize 1800k -profile:v baseline -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 64k -f mp4 \"{tmpGpu}\"";
                     var (ok, stderr) = await TryRunFfmpegAsync(nvencArgs, timeout, ct).ConfigureAwait(false);
                     sw.Stop();
                     if (ok && IsNonEmptyFile(tmpGpu))
@@ -843,7 +923,7 @@ namespace AnnaHub.Core.Media
             var swCpu = Stopwatch.StartNew();
             try
             {
-                string cpuArgs = $"-y -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v libx264 -preset veryfast -crf 28 -maxrate 1500k -bufsize 3000k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 96k -f mp4 \"{tmpCpu}\"";
+                string cpuArgs = $"-y -i \"{srcPath}\" -vf \"{scaleFilter}\" -c:v libx264 -preset veryfast -crf 28 -maxrate 900k -bufsize 1800k -profile:v baseline -level 3.0 -pix_fmt yuv420p -movflags +faststart -c:a aac -b:a 64k -f mp4 \"{tmpCpu}\"";
                 var (ok, stderr) = await TryRunFfmpegAsync(cpuArgs, timeout, ct).ConfigureAwait(false);
                 swCpu.Stop();
                 if (ok && IsNonEmptyFile(tmpCpu))
@@ -901,6 +981,11 @@ namespace AnnaHub.Core.Media
                         {
                             TryDeleteFile(fi.FullName);
                         }
+                        continue;
+                    }
+
+                    if (fi.Name.StartsWith("avatar_", StringComparison.OrdinalIgnoreCase))
+                    {
                         continue;
                     }
 
