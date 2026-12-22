@@ -138,7 +138,7 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Json(new { error = "Valid adapter token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                return await HandleUploadAsync(context, mediaService, mediaService.MaxUploadBytes).ConfigureAwait(false);
+                return await HandleUploadAsync(context, mediaService, mediaService.MaxUploadBytes, allowPersistent: true).ConfigureAwait(false);
             });
 
             endpoints.MapPost("/media/client-upload", async (
@@ -155,16 +155,34 @@ namespace AnnaHub.Server.Endpoints
                     return Results.Json(new { error = "Valid Hub client token is required" }, statusCode: StatusCodes.Status401Unauthorized);
                 }
 
-                return await HandleUploadAsync(context, mediaService, mediaService.MaxClientUploadBytes).ConfigureAwait(false);
+                return await HandleUploadAsync(context, mediaService, mediaService.MaxClientUploadBytes, allowPersistent: false).ConfigureAwait(false);
             });
 
             return endpoints;
         }
 
+        private static bool IsPersistentAvatarUpload(string? fileName, string? mimeType, HttpContext context, bool allowPersistent)
+        {
+            if (!allowPersistent) return false;
+            if (string.Equals(context.Request.Query["persistent"].ToString(), "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (!string.IsNullOrWhiteSpace(fileName) &&
+                fileName.StartsWith("avatar", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(mimeType) &&
+                mimeType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+
         private static async Task<IResult> HandleUploadAsync(
             HttpContext context,
             MediaProxyService mediaService,
-            long maxBytes)
+            long maxBytes,
+            bool allowPersistent)
         {
             // Allow a small margin for multipart boundaries/headers, but refuse
             // obviously oversized or unbounded multipart bodies before buffering.
@@ -198,22 +216,27 @@ namespace AnnaHub.Server.Endpoints
                     }
 
                     await using var stream = file.OpenReadStream();
+                    bool persistent = IsPersistentAvatarUpload(file.FileName, declaredMime, context, allowPersistent);
                     var (mediaId, url) = await mediaService.SaveUploadAsync(
                         stream,
                         file.FileName,
                         declaredMime,
                         context.RequestAborted,
-                        maxBytesOverride: maxBytes).ConfigureAwait(false);
+                        maxBytesOverride: maxBytes,
+                        persistent: persistent).ConfigureAwait(false);
                     return Results.Ok(new { media_id = mediaId, url });
                 }
 
                 string? fileName = context.Request.Headers["X-File-Name"].ToString();
+                string effectiveName = string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName;
+                bool bodyPersistent = IsPersistentAvatarUpload(effectiveName, context.Request.ContentType, context, allowPersistent);
                 var (id, mediaUrl) = await mediaService.SaveUploadAsync(
                     context.Request.Body,
-                    string.IsNullOrWhiteSpace(fileName) ? "upload.bin" : fileName,
+                    effectiveName,
                     context.Request.ContentType,
                     context.RequestAborted,
-                    maxBytesOverride: maxBytes).ConfigureAwait(false);
+                    maxBytesOverride: maxBytes,
+                    persistent: bodyPersistent).ConfigureAwait(false);
 
                 return Results.Ok(new { media_id = id, url = mediaUrl });
             }

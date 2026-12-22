@@ -1,5 +1,20 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.3.0` — 2026-12-22)
+
+- [x] **Telegram 穩定度與頭像完整性**：
+  - [x] 修復 Docker 重啟後每次需重掃 QR 的問題：當 `client.UserId != 0` 時直接透過 `Users_GetUsers(InputUser.Self)` 續期既有 session，不再誤觸發 `phone_number` 驗證錯誤。
+  - [x] 修復通知顯示 `telegram:channel:...` ID 的問題：`ResolveSenderName` 補齊群組／頻道標題查詢。
+  - [x] 新增聊天室背景頭像同步（`SyncAvatarsInBackgroundAsync`）與聊天室內發言者頭像同步（`QueueSenderAvatarIfMissing`），並保留 `hub_chats` 既有 `IsPinned` / `IsMuted` / 頭像與較新訊息預覽。
+  - [x] 歷史訊息（`FetchHistoryAsync`）改為懶載入媒體（`emitMediaDownload: false`），消除切換群組/頻道長時間卡頓。
+  - [x] 實作 `FetchMessageAsync(chatId, messageId)`：即使容器重啟或快取淘汰，重試舊訊息仍可回 Telegram 源站重抓並補齊 `_mediaRefs`。
+- [x] **全平台統一三層多媒體策略（`MediaProxyService`）**：
+  - [x] **永久頭像區**：`persistent: true` 使用 `avatar_` 前綴儲存，於 `MaybeCleanupCache` 豁免 72h TTL 與 LRU 淘汰。
+  - [x] **影片按需下載與 540p 轉碼**：Telegram 不再自動下載入站影片，首次播放才下載並統一轉為 **540p**（`min(960,iw):min(540,ih)`、`maxrate 900k`、`AAC 64k`、`+faststart`）；同步套用至所有平台的 `transcode=mp4` / `ProxyExternalMediaAsync`。
+  - [x] **圖片 1024px 壓縮**：`SaveUploadAsync` 新增 `compressImage1024`（`>40 KB` 且壓縮後較小才取代），`ProxyExternalMediaAsync` 預設長邊 `1024px`。
+  - [x] 預設快取上限自 `512 MB` 調升至 **`1536 MB`**；新增 `CachedFileExists` 確保不會回傳已淘汰的 404 快取連結；非永久上傳完成後亦主動觸發快取清理。
+- [x] **單元測試**：`AnnaHub.Tests` **54/54** 全數通過。
+
 ## 已完成里程碑 (`v0.2.0` — 2026-12-21)
 
 - [x] **客戶端媒體上傳與跨平台修復**：
