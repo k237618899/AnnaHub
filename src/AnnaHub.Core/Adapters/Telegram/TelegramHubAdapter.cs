@@ -98,6 +98,9 @@ namespace AnnaHub.Core.Adapters.Telegram
         private readonly ConcurrentDictionary<long, ChatBase> _chats = new();
         private readonly ConcurrentDictionary<string, TelegramMediaRef> _mediaRefs = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, string> _cachedMediaUrls = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, string> _avatarUrlCache = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, byte> _avatarInFlight = new(StringComparer.Ordinal);
+        private readonly SemaphoreSlim _avatarSemaphore = new(1, 1);
 
         private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
         private readonly object _authLock = new();
@@ -953,8 +956,19 @@ namespace AnnaHub.Core.Adapters.Telegram
                 }
             }
 
+            Dictionary<string, HubChatDto> existingMap;
+            try
+            {
+                existingMap = await LoadExistingChatsMapAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                existingMap = new Dictionary<string, HubChatDto>(StringComparer.Ordinal);
+            }
+
             var contacts = new List<HubContactDto>();
             var groups = new List<HubGroupDto>();
+            var avatarQueue = new List<(string ChatId, IPeerInfo Peer, string Title, string ChatType, string LastMsgId, string Preview, long LastTs, int Unread)>();
 
             foreach (var dBase in dialogs.dialogs ?? Array.Empty<DialogBase>())
             {
@@ -964,20 +978,24 @@ namespace AnnaHub.Core.Adapters.Telegram
 
                 string chatType = "private";
                 string title = chatId;
+                IPeerInfo? avatarPeer = null;
                 if (d.peer is PeerUser pu && _users.TryGetValue(pu.user_id, out var u))
                 {
                     title = BuildUserDisplayName(u);
                     chatType = "private";
+                    avatarPeer = u;
                 }
                 else if (d.peer is PeerChat pc && _chats.TryGetValue(pc.chat_id, out var c))
                 {
                     title = c.Title ?? chatId;
                     chatType = "group";
+                    avatarPeer = c;
                 }
                 else if (d.peer is PeerChannel pch && _chats.TryGetValue(pch.channel_id, out var ch))
                 {
                     title = ch.Title ?? chatId;
                     chatType = ch is Channel chan && chan.flags.HasFlag(Channel.Flags.broadcast) ? "channel" : "group";
+                    avatarPeer = ch;
                 }
 
                 string preview = string.Empty;
@@ -989,28 +1007,40 @@ namespace AnnaHub.Core.Adapters.Telegram
                     preview = BuildPreview(fullMsg);
                 }
 
+                string cachedAvatar = GetCachedAvatarUrl(chatId);
+                existingMap.TryGetValue(chatId, out var existingChat);
                 await _repository.UpsertChatAsync(new HubChatDto
                 {
                     Platform = Platform,
                     ChatId = chatId,
                     ChatType = chatType,
                     Title = title,
+                    AvatarUrl = string.IsNullOrEmpty(cachedAvatar) ? (existingChat?.AvatarUrl ?? string.Empty) : cachedAvatar,
                     LastMessageId = lastMsgId,
                     LastMessagePreview = preview,
                     LastMessageTime = lastTs,
-                    UnreadCount = d.unread_count
+                    UnreadCount = d.unread_count,
+                    IsPinned = existingChat?.IsPinned ?? false,
+                    IsMuted = existingChat?.IsMuted ?? false
                 }, ct).ConfigureAwait(false);
+
+                if (avatarPeer != null && string.IsNullOrEmpty(cachedAvatar) && !_avatarUrlCache.ContainsKey(chatId))
+                {
+                    avatarQueue.Add((chatId, avatarPeer, title, chatType, lastMsgId, preview, lastTs, d.unread_count));
+                }
             }
 
             foreach (var u in _users.Values)
             {
                 if (u.IsBot || u.flags.HasFlag(User.Flags.deleted)) continue;
+                string uid = FormatUserChatId(u.id);
                 contacts.Add(new HubContactDto
                 {
                     Platform = Platform,
-                    UserId = FormatUserChatId(u.id),
+                    UserId = uid,
                     DisplayName = BuildUserDisplayName(u),
                     Remark = string.Empty,
+                    AvatarUrl = GetCachedAvatarUrl(uid),
                     CategoryName = "Telegram",
                     CategoryOrder = 0
                 });
@@ -1020,24 +1050,34 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
                 if (c is Chat chat && !chat.flags.HasFlag(Chat.Flags.deactivated))
                 {
+                    string gid = FormatGroupChatId(chat.id);
                     groups.Add(new HubGroupDto
                     {
                         Platform = Platform,
-                        GroupId = FormatGroupChatId(chat.id),
-                        Name = chat.title ?? FormatGroupChatId(chat.id),
+                        GroupId = gid,
+                        Name = chat.title ?? gid,
+                        AvatarUrl = GetCachedAvatarUrl(gid),
                         MemberCount = chat.participants_count
                     });
                 }
                 else if (c is Channel channel && !channel.flags.HasFlag(Channel.Flags.left))
                 {
+                    string gid = FormatChannelChatId(channel.id);
                     groups.Add(new HubGroupDto
                     {
                         Platform = Platform,
-                        GroupId = FormatChannelChatId(channel.id),
-                        Name = channel.title ?? FormatChannelChatId(channel.id),
+                        GroupId = gid,
+                        Name = channel.title ?? gid,
+                        AvatarUrl = GetCachedAvatarUrl(gid),
                         MemberCount = channel.participants_count
                     });
                 }
+            }
+
+            if (avatarQueue.Count > 0 && _mediaProxy != null)
+            {
+                var bgCt = _cts?.Token ?? ct;
+                _ = Task.Run(() => SyncAvatarsInBackgroundAsync(client, avatarQueue, bgCt), CancellationToken.None);
             }
 
             if (contacts.Count > 0)
@@ -1192,7 +1232,7 @@ namespace AnnaHub.Core.Adapters.Telegram
             foreach (var msgBase in history.Messages ?? Array.Empty<MessageBase>())
             {
                 if (msgBase is not Message msg) continue;
-                var dto = await MapMessageAsync(msg, emitMediaDownload: true, ct).ConfigureAwait(false);
+                var dto = await MapMessageAsync(msg, emitMediaDownload: false, ct).ConfigureAwait(false);
                 if (dto == null) continue;
                 dto.ChatId = chatId;
                 items.Add(dto);
@@ -1368,6 +1408,10 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     url = await CacheTelegramMediaAsync(refId, mediaRef, ct).ConfigureAwait(false);
                 }
+                else
+                {
+                    _cachedMediaUrls.TryGetValue(refId, out url);
+                }
 
                 return new HubSegmentDto
                 {
@@ -1426,6 +1470,10 @@ namespace AnnaHub.Core.Adapters.Telegram
                 if (shouldAutoDownload)
                 {
                     url = await CacheTelegramMediaAsync(refId, mediaRef, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    _cachedMediaUrls.TryGetValue(refId, out url);
                 }
 
                 return new HubSegmentDto
@@ -1552,6 +1600,137 @@ namespace AnnaHub.Core.Adapters.Telegram
             PeerChannel pch => FormatChannelChatId(pch.channel_id),
             _ => string.Empty
         };
+
+        private string GetCachedAvatarUrl(string? peerKey)
+        {
+            if (string.IsNullOrEmpty(peerKey)) return string.Empty;
+            return _avatarUrlCache.TryGetValue(peerKey, out var url) ? url : string.Empty;
+        }
+
+        private async Task<Dictionary<string, HubChatDto>> LoadExistingChatsMapAsync(CancellationToken ct)
+        {
+            var map = new Dictionary<string, HubChatDto>(StringComparer.Ordinal);
+            string? cursor = null;
+            for (int page = 0; page < 10; page++)
+            {
+                var res = await _repository.ListChatsAsync(Platform, cursor, 200, ct).ConfigureAwait(false);
+                if (res.Items != null)
+                {
+                    foreach (var c in res.Items)
+                    {
+                        if (!string.IsNullOrEmpty(c.ChatId))
+                        {
+                            map[c.ChatId] = c;
+                        }
+                    }
+                }
+                if (!res.HasMore || string.IsNullOrEmpty(res.NextCursor))
+                {
+                    break;
+                }
+                cursor = res.NextCursor;
+            }
+            return map;
+        }
+
+        private async Task SyncAvatarsInBackgroundAsync(
+            WTelegram.Client client,
+            List<(string ChatId, IPeerInfo Peer, string Title, string ChatType, string LastMsgId, string Preview, long LastTs, int Unread)> items,
+            CancellationToken ct)
+        {
+            if (_mediaProxy == null) return;
+            bool acquired = false;
+            try
+            {
+                await _avatarSemaphore.WaitAsync(ct).ConfigureAwait(false);
+                acquired = true;
+
+                Dictionary<string, HubChatDto> existingMap;
+                try
+                {
+                    existingMap = await LoadExistingChatsMapAsync(ct).ConfigureAwait(false);
+                }
+                catch
+                {
+                    existingMap = new Dictionary<string, HubChatDto>(StringComparer.Ordinal);
+                }
+
+                foreach (var item in items)
+                {
+                    if (ct.IsCancellationRequested || _status != AdapterStatus.Connected || !ReferenceEquals(_client, client))
+                    {
+                        break;
+                    }
+                    if (_avatarUrlCache.ContainsKey(item.ChatId) || !_avatarInFlight.TryAdd(item.ChatId, 1))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        using var ms = new MemoryStream();
+                        await client.DownloadProfilePhotoAsync(item.Peer, ms, big: false).ConfigureAwait(false);
+                        if (ms.Length == 0)
+                        {
+                            _avatarUrlCache[item.ChatId] = string.Empty;
+                            continue;
+                        }
+
+                        ms.Position = 0;
+                        string safeName = $"tg_avatar_{item.ChatId.Replace(':', '_')}.jpg";
+                        var (_, url) = await _mediaProxy.SaveUploadAsync(ms, safeName, "image/jpeg", ct).ConfigureAwait(false);
+                        _avatarUrlCache[item.ChatId] = url;
+
+                        existingMap.TryGetValue(item.ChatId, out var existing);
+                        var updatedChat = new HubChatDto
+                        {
+                            Platform = Platform,
+                            ChatId = item.ChatId,
+                            ChatType = item.ChatType,
+                            Title = item.Title,
+                            AvatarUrl = url,
+                            LastMessageId = existing != null && existing.LastMessageTime >= item.LastTs && !string.IsNullOrEmpty(existing.LastMessageId)
+                                ? existing.LastMessageId
+                                : item.LastMsgId,
+                            LastMessagePreview = existing != null && existing.LastMessageTime >= item.LastTs && !string.IsNullOrEmpty(existing.LastMessagePreview)
+                                ? existing.LastMessagePreview
+                                : item.Preview,
+                            LastMessageTime = existing != null ? Math.Max(existing.LastMessageTime, item.LastTs) : item.LastTs,
+                            UnreadCount = existing != null ? Math.Max(existing.UnreadCount, item.Unread) : item.Unread,
+                            IsPinned = existing?.IsPinned ?? false,
+                            IsMuted = existing?.IsMuted ?? false
+                        };
+                        await _repository.UpsertChatAsync(updatedChat, ct).ConfigureAwait(false);
+                        EventReceived?.Invoke(this, new HubAdapterEvent
+                        {
+                            Platform = Platform,
+                            Event = "chat.updated",
+                            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                            Data = JToken.FromObject(updatedChat)
+                        });
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[Telegram] avatar fetch skipped for {item.ChatId}: {SanitizeErrorMessage(ex)}");
+                    }
+                    finally
+                    {
+                        _avatarInFlight.TryRemove(item.ChatId, out _);
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+            }
+            finally
+            {
+                if (acquired) _avatarSemaphore.Release();
+            }
+        }
 
         private string ResolveSenderName(long userId, string fallback)
         {
