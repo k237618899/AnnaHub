@@ -1284,7 +1284,8 @@ namespace AnnaHub.Core.Adapters.Telegram
         public async Task<string?> ResolveMediaUrlAsync(string resourceId, CancellationToken ct = default)
         {
             if (string.IsNullOrWhiteSpace(resourceId)) return null;
-            if (_cachedMediaUrls.TryGetValue(resourceId, out var existing))
+            string? existing = TryGetLiveCachedMediaUrl(resourceId);
+            if (!string.IsNullOrEmpty(existing))
             {
                 return existing;
             }
@@ -1410,7 +1411,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 }
                 else
                 {
-                    _cachedMediaUrls.TryGetValue(refId, out url);
+                    url = TryGetLiveCachedMediaUrl(refId);
                 }
 
                 return new HubSegmentDto
@@ -1473,7 +1474,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                 }
                 else
                 {
-                    _cachedMediaUrls.TryGetValue(refId, out url);
+                    url = TryGetLiveCachedMediaUrl(refId);
                 }
 
                 return new HubSegmentDto
@@ -1490,10 +1491,25 @@ namespace AnnaHub.Core.Adapters.Telegram
             return null;
         }
 
+        private string? TryGetLiveCachedMediaUrl(string refId)
+        {
+            if (!_cachedMediaUrls.TryGetValue(refId, out var existing) || string.IsNullOrEmpty(existing))
+            {
+                return null;
+            }
+            if (_mediaProxy != null && !_mediaProxy.CachedFileExists(existing))
+            {
+                _cachedMediaUrls.TryRemove(refId, out _);
+                return null;
+            }
+            return existing;
+        }
+
         private async Task<string?> CacheTelegramMediaAsync(string refId, TelegramMediaRef mediaRef, CancellationToken ct)
         {
             if (_mediaProxy == null) return null;
-            if (_cachedMediaUrls.TryGetValue(refId, out var existing))
+            string? existing = TryGetLiveCachedMediaUrl(refId);
+            if (!string.IsNullOrEmpty(existing))
             {
                 return existing;
             }

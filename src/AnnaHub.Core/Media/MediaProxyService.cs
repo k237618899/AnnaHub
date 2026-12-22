@@ -110,7 +110,7 @@ namespace AnnaHub.Core.Media
 
             int maxMb = int.TryParse(Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_CACHE_MAX_MB"), out int parsedMb) && parsedMb > 0
                 ? parsedMb
-                : 512;
+                : 1536;
             int ttlHours = int.TryParse(Environment.GetEnvironmentVariable("ANNAHUB_MEDIA_CACHE_TTL_HOURS"), out int parsedTtl) && parsedTtl > 0
                 ? parsedTtl
                 : 72;
@@ -189,6 +189,22 @@ namespace AnnaHub.Core.Media
             return CryptographicOperations.FixedTimeEquals(
                 Encoding.UTF8.GetBytes(expected),
                 Encoding.UTF8.GetBytes(token.ToLowerInvariant()));
+        }
+
+        public bool CachedFileExists(string? urlOrMediaId)
+        {
+            if (string.IsNullOrWhiteSpace(urlOrMediaId)) return false;
+            string raw = urlOrMediaId.Trim();
+            int queryIdx = raw.IndexOf('?');
+            if (queryIdx >= 0) raw = raw.Substring(0, queryIdx);
+            int mediaMarker = raw.IndexOf("/media/", StringComparison.OrdinalIgnoreCase);
+            if (mediaMarker >= 0)
+            {
+                raw = raw.Substring(mediaMarker + "/media/".Length);
+            }
+            string fileName = Path.GetFileName(raw);
+            if (string.IsNullOrWhiteSpace(fileName) || fileName.Contains("..")) return false;
+            return IsNonEmptyFile(Path.Combine(_cacheDir, fileName));
         }
 
         public async Task<(string MediaId, string Url)> SaveUploadAsync(
