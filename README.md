@@ -137,7 +137,7 @@ AnnaHub/
 
 為了在**不經過 CDN / Tunnel 中轉減速**的前提下，同時支援現代與經典低規格裝置，後續規劃採以下分期路線（詳見 [TODO.md](TODO.md)）：
 
-- **同源直連 `wss://`（Caddy + DNS-01 TLS）**：搭配 Cloudflare API Token（灰雲朵直連，零 CDN 減速）自動簽發憑證並支援 STUN 打洞埠，一次解決 Mixed Content、CORS、PWA 與麥克風權限限制；iOS 9 等舊系統可搭配 ZeroSSL 或單次信任描述檔。
+- **彈性部署與 `wss://` 支援**：既支援**直接部署於一般公網 VPS**（Docker Compose 一鍵上線，搭配標準 80/443 自動簽發 TLS 憑證），也支援**家庭內網 / IPv6 實體機 + STUN 直連**（Caddy + Cloudflare DNS-01 灰雲朵直連，零 CDN 減速），一次解決 Mixed Content、CORS、PWA 與麥克風權限限制；iOS 9 等舊系統可搭配 ZeroSSL 或單次信任描述檔。
 - **Web 雙軌前端託管**：
   - **`/web/`（現代 PWA 版）**：面向 iOS 16.4+（支援加入主畫面 + Web Push 鎖屏推播，免開發者憑證與 7 天重簽）、現代 Android 與桌面瀏覽器，支援 `MediaRecorder` 語音錄製與響應式雙欄 UI。
   - **`/lite/`（極輕量 ES5 版 + HTTP 輪詢 Fallback）**：零框架（約 20–40 KB），專為 **iPhone 4s / iPod touch 5（iOS 9.3.5/9.3.6）**、**Sony Ericsson Xperia Play（Android 2.3.4 / 4.x）** 等 512 MB RAM 經典裝置設計，直接複用伺服器端 540p H.264 Baseline MP4 與 1024px JPEG。
