@@ -1559,6 +1559,17 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
                 return BuildUserDisplayName(u);
             }
+            if (!string.IsNullOrWhiteSpace(fallback) && TryParseChatId(fallback, out string kind, out long peerId))
+            {
+                if ((kind == "channel" || kind == "chat") && _chats.TryGetValue(peerId, out var ch) && !string.IsNullOrWhiteSpace(ch.Title))
+                {
+                    return ch.Title;
+                }
+                if (kind == "user" && _users.TryGetValue(peerId, out var fu))
+                {
+                    return BuildUserDisplayName(fu);
+                }
+            }
             return fallback;
         }
 
