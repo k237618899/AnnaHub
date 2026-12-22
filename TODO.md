@@ -61,6 +61,11 @@
 
 ## 待辦與後續計畫
 
+- [ ] **Web 雙軌託管與直連 `wss://` 支援（規劃中）**：
+  - [ ] **Caddy / Nginx + DNS-01 TLS 反向代理範例**：以 Cloudflare 灰雲朵直連 DDNS + API Token DNS-01 自動簽發憑證（零 CDN/Tunnel 減速），支援 `wss://` 與 `https://.../media`，並提供 iOS 9 相容（ZeroSSL / 根憑證描述檔）說明。
+  - [ ] **HTTP 長輪詢 Fallback API**（如 `GET /lite/api/poll`、`POST /lite/api/send`）：相容不支援 RFC 6455 `WebSocket` 與 TLS 1.2 的古董瀏覽器（如 **Android 2.3.4 Xperia Play 原廠瀏覽器**、iOS 5/6 等）。
+  - [ ] **託管 `/web/` 現代 PWA 與 `/lite/` 極輕量 ES5 前端**：共用同一套 `/ws` 與 `/media` API，並於 `/web/` 偵測舊瀏覽器時自動導向 `/lite/`。
+  - [ ] **Web Push（VAPID）推播支援**：提供 iOS 16.4+ PWA 加入主畫面後的鎖屏推播能力（免 $99 Apple Developer 憑證與 7 天重簽）。
 - [ ] **LINE Sidecar（`adapters/line-adapter`，低優先級）**：視未來副號測試需求評估 `softnetics/line-rs` 或 `evex-dev/linejs` 接入 `/internal/adapter`（WeChat 暫不實作）。
 - [ ] **Telegram 進階整理與體驗**：
   - [ ] 將 `TelegramHubAdapter.cs` 拆分為設定／認證／訊息映射／ID 解析模組。

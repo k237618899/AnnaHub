@@ -110,7 +110,7 @@ docker compose --profile whatsapp up -d --build
 | `ANNAHUB_ADAPTER_TOKEN` | _(空)_ | `/internal/adapter` 與 `/media/upload` 的 Sidecar 共用權杖；未設定時回 `503`，WhatsApp 上傳必須設定 |
 | `ANNAHUB_MEDIA_SECRET` | _(自動產生並持久化)_ | `/media/{id}?token=...` 簽章金鑰；未設定時在 `media-cache/.media-signing-key` 產生隨機金鑰 |
 | `ANNAHUB_HWACCEL` | `auto` | 影片轉碼硬體加速模式：`auto`、`nvenc`、`cpu` |
-| `ANNAHUB_MEDIA_CACHE_MAX_MB` | `512` | `/app/media-cache` LRU 容量上限（MB） |
+| `ANNAHUB_MEDIA_CACHE_MAX_MB` | `1536` | `/app/media-cache` LRU 容量上限（MB） |
 | `ANNAHUB_MEDIA_CACHE_TTL_HOURS` | `72` | 媒體快取檔案保留時間（小時） |
 | `ANNAHUB_MEDIA_MAX_UPLOAD_MB` | `100` | `/media/upload`（Sidecar）單檔大小上限（MB） |
 | `ANNAHUB_MEDIA_MAX_CLIENT_UPLOAD_MB` | `25` | `/media/client-upload`（客戶端）單檔大小上限（MB） |
@@ -132,6 +132,16 @@ AnnaHub/
 │   └── AnnaHub.Tests/          # xUnit 單元測試（目前 54 項全數通過，涵蓋媒體安全、路由去重、Telegram 與合約序列化）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
+
+## 未來展望與跨平台路線圖
+
+為了在**不經過 CDN / Tunnel 中轉減速**的前提下，同時支援現代與經典低規格裝置，後續規劃採以下分期路線（詳見 [TODO.md](TODO.md)）：
+
+- **同源直連 `wss://`（Caddy + DNS-01 TLS）**：搭配 Cloudflare API Token（灰雲朵直連，零 CDN 減速）自動簽發憑證並支援 STUN 打洞埠，一次解決 Mixed Content、CORS、PWA 與麥克風權限限制；iOS 9 等舊系統可搭配 ZeroSSL 或單次信任描述檔。
+- **Web 雙軌前端託管**：
+  - **`/web/`（現代 PWA 版）**：面向 iOS 16.4+（支援加入主畫面 + Web Push 鎖屏推播，免開發者憑證與 7 天重簽）、現代 Android 與桌面瀏覽器，支援 `MediaRecorder` 語音錄製與響應式雙欄 UI。
+  - **`/lite/`（極輕量 ES5 版 + HTTP 輪詢 Fallback）**：零框架（約 20–40 KB），專為 **iPhone 4s / iPod touch 5（iOS 9.3.5/9.3.6）**、**Sony Ericsson Xperia Play（Android 2.3.4 / 4.x）** 等 512 MB RAM 經典裝置設計，直接複用伺服器端 540p H.264 Baseline MP4 與 1024px JPEG。
+- **LINE Sidecar（低優先級）**：未來視需要評估接入 `adapters/line-adapter`。
 
 ## 測試
 
