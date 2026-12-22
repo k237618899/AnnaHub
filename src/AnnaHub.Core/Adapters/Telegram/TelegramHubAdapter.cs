@@ -555,11 +555,13 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     try
                     {
-                        var resumed = await client.LoginUserIfNeeded(reloginOnFailedResume: false).ConfigureAwait(false);
+                        var users = await client.Users_GetUsers(new InputUserBase[] { InputUser.Self }).ConfigureAwait(false);
                         ct.ThrowIfCancellationRequested();
-                        if (resumed != null)
+                        var selfUser = users?.OfType<User>().FirstOrDefault(u => u.id == client.UserId)
+                            ?? users?.OfType<User>().FirstOrDefault();
+                        if (selfUser != null)
                         {
-                            return resumed;
+                            return selfUser;
                         }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -568,7 +570,7 @@ namespace AnnaHub.Core.Adapters.Telegram
                     }
                     catch (Exception ex)
                     {
-                        Console.Error.WriteLine($"[Telegram] TryResume LoginUserIfNeeded failed: {SanitizeErrorMessage(ex)}");
+                        Console.Error.WriteLine($"[Telegram] TryResume Users_GetUsers failed: {SanitizeErrorMessage(ex)}");
                         if (!IsSessionInvalidatedError(ex))
                         {
                             throw;
