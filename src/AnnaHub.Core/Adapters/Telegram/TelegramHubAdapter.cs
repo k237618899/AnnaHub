@@ -459,9 +459,14 @@ namespace AnnaHub.Core.Adapters.Telegram
                 RestrictSessionPermissions(_sessionPath);
                 ct.ThrowIfCancellationRequested();
 
+                bool sessionExists = File.Exists(_sessionPath);
+                long sessionBytes = sessionExists ? new FileInfo(_sessionPath).Length : 0;
+                Console.WriteLine($"[Telegram] ConnectAsync complete: sessionPath={_sessionPath}, exists={sessionExists}, size={sessionBytes}, userId={client.UserId}, hasUser={client.User != null}");
+
                 User? user = await TryResumeExistingSessionAsync(client, ct).ConfigureAwait(false);
                 if (user == null)
                 {
+                    Console.WriteLine($"[Telegram] Session resume returned null; falling back to authMode={_config.AuthMode}");
                     if (_config.AuthMode == "phone" && !string.IsNullOrWhiteSpace(_config.PhoneNumber))
                     {
                         user = await LoginWithPhoneAsync(client, _config.PhoneNumber!, ct).ConfigureAwait(false);
@@ -470,6 +475,10 @@ namespace AnnaHub.Core.Adapters.Telegram
                     {
                         user = await LoginWithQrAnd2FaAsync(client, ct).ConfigureAwait(false);
                     }
+                }
+                else
+                {
+                    Console.WriteLine($"[Telegram] Resumed existing session for userId={user.id}");
                 }
 
                 if (user == null)
@@ -530,6 +539,7 @@ namespace AnnaHub.Core.Adapters.Telegram
 
             if (!File.Exists(_sessionPath))
             {
+                Console.WriteLine($"[Telegram] TryResume: session file missing at {_sessionPath}");
                 return null;
             }
 
@@ -537,11 +547,39 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
                 if (new FileInfo(_sessionPath).Length == 0)
                 {
+                    Console.WriteLine("[Telegram] TryResume: session file is empty");
                     return null;
+                }
+
+                if (client.UserId != 0)
+                {
+                    try
+                    {
+                        var resumed = await client.LoginUserIfNeeded(reloginOnFailedResume: false).ConfigureAwait(false);
+                        ct.ThrowIfCancellationRequested();
+                        if (resumed != null)
+                        {
+                            return resumed;
+                        }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[Telegram] TryResume LoginUserIfNeeded failed: {SanitizeErrorMessage(ex)}");
+                        if (!IsSessionInvalidatedError(ex))
+                        {
+                            throw;
+                        }
+                        return null;
+                    }
                 }
 
                 string? needed = await client.Login(null).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
+                Console.WriteLine($"[Telegram] TryResume Login(null): needed={needed ?? "null"}, hasUser={client.User != null}, userId={client.UserId}");
                 if (needed == null && client.User != null)
                 {
                     return client.User;
@@ -551,12 +589,33 @@ namespace AnnaHub.Core.Adapters.Telegram
             {
                 throw;
             }
-            catch
+            catch (RpcException ex) when (IsSessionInvalidatedError(ex))
             {
-                // Session cannot be resumed; fall through to QR login.
+                Console.Error.WriteLine($"[Telegram] TryResume session invalidated: {SanitizeErrorMessage(ex)}");
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[Telegram] TryResume failed: {SanitizeErrorMessage(ex)}");
+                throw;
             }
 
             return null;
+        }
+
+        private static bool IsSessionInvalidatedError(Exception ex)
+        {
+            if (ex is RpcException rpc)
+            {
+                string msg = rpc.Message ?? string.Empty;
+                return msg.Contains("AUTH_KEY_UNREGISTERED", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("SESSION_REVOKED", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("SESSION_EXPIRED", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("USER_DEACTIVATED", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("AUTH_KEY_INVALID", StringComparison.OrdinalIgnoreCase)
+                    || msg.Contains("AUTH_KEY_DUPLICATED", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
         }
 
         private async Task<User> LoginWithPhoneAsync(WTelegram.Client client, string phoneNumber, CancellationToken ct)
