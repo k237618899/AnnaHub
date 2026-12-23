@@ -165,6 +165,56 @@
     return t ? t.charAt(0).toUpperCase() : '?';
   }
 
+  const MAX_CONCURRENT_HUB_AVATARS = 4;
+  const hubAvatarQueue = [];
+  let activeHubAvatars = 0;
+  const avatarFailedUntil = new Map();
+  const avatarLoadedUrls = new Set();
+
+  function isHubMediaUrl(url) {
+    if (!url) return false;
+    try {
+      const parsed = new URL(url, window.location.origin);
+      return parsed.pathname.startsWith('/media/');
+    } catch {
+      return false;
+    }
+  }
+
+  function pumpHubAvatarQueue() {
+    while (activeHubAvatars < MAX_CONCURRENT_HUB_AVATARS && hubAvatarQueue.length > 0) {
+      const task = hubAvatarQueue.shift();
+      if (!task || !task.img.isConnected) continue;
+      activeHubAvatars++;
+      const finish = () => {
+        activeHubAvatars = Math.max(0, activeHubAvatars - 1);
+        pumpHubAvatarQueue();
+      };
+      task.img.addEventListener('load', () => {
+        avatarLoadedUrls.add(task.url);
+        avatarFailedUntil.delete(task.url);
+        finish();
+      }, { once: true });
+      task.img.addEventListener('error', () => {
+        if (task.attempt < 1 && task.img.isConnected) {
+          finish();
+          setTimeout(() => {
+            if (task.img.isConnected) {
+              hubAvatarQueue.push({ img: task.img, url: task.url, initial: task.initial, box: task.box, attempt: task.attempt + 1 });
+              pumpHubAvatarQueue();
+            }
+          }, 800);
+          return;
+        }
+        avatarFailedUntil.set(task.url, Date.now() + 60000);
+        clearChildren(task.box);
+        task.box.textContent = task.initial;
+        finish();
+      }, { once: true });
+      task.img.src = task.url;
+    }
+  }
+
   function createAvatarElement(rawAvatarUrl, title, className) {
     const box = document.createElement('div');
     box.className = className || 'avatar';
@@ -176,10 +226,32 @@
       return box;
     }
 
+    const failedAt = avatarFailedUntil.get(resolved);
+    if (failedAt && failedAt > Date.now()) {
+      box.textContent = initial;
+      return box;
+    }
+
     const img = document.createElement('img');
-    img.src = resolved;
     img.alt = title || '';
+    img.decoding = 'async';
+
+    if (isHubMediaUrl(resolved) && !avatarLoadedUrls.has(resolved)) {
+      img.style.display = 'none';
+      img.addEventListener('load', () => {
+        img.style.display = '';
+        box.textContent = '';
+        box.appendChild(img);
+      }, { once: true });
+      box.textContent = initial;
+      box.appendChild(img);
+      hubAvatarQueue.push({ img, url: resolved, initial, box, attempt: 0 });
+      queueMicrotask(pumpHubAvatarQueue);
+      return box;
+    }
+
     img.loading = 'lazy';
+    img.src = resolved;
     img.addEventListener('error', () => {
       clearChildren(box);
       box.textContent = initial;

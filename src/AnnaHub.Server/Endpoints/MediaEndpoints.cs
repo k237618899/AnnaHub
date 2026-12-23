@@ -121,6 +121,10 @@ namespace AnnaHub.Server.Endpoints
                     return Results.NotFound();
                 }
 
+                bool isPersistentAvatar = mediaId.StartsWith("avatar_", StringComparison.OrdinalIgnoreCase);
+                context.Response.Headers.CacheControl = isPersistentAvatar
+                    ? "private, max-age=604800, immutable"
+                    : "private, max-age=86400";
                 return Results.File(result.FilePath, result.MimeType, enableRangeProcessing: true);
             });
 
