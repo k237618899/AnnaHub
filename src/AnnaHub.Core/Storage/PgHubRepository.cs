@@ -634,8 +634,33 @@ namespace AnnaHub.Core.Storage
                                   !string.Equals(platform, HubPlatforms.All, StringComparison.OrdinalIgnoreCase);
 
             string sql = filterPlatform
-                ? "SELECT platform, user_id, display_name, remark, avatar_url, category_name, category_order FROM hub_contacts WHERE platform = @platform ORDER BY category_order, category_name, display_name, user_id;"
-                : "SELECT platform, user_id, display_name, remark, avatar_url, category_name, category_order FROM hub_contacts ORDER BY platform, category_order, category_name, display_name, user_id;";
+                ? """
+                  SELECT ct.platform, ct.user_id, ct.display_name, ct.remark,
+                         COALESCE(
+                             NULLIF(ct.avatar_url, ''),
+                             (SELECT NULLIF(c.avatar_url, '') FROM hub_chats c
+                               WHERE c.platform = ct.platform AND c.chat_id = ct.user_id
+                               ORDER BY c.last_message_ms DESC LIMIT 1),
+                             ''
+                         ) AS avatar_url,
+                         ct.category_name, ct.category_order
+                  FROM hub_contacts ct
+                  WHERE ct.platform = @platform
+                  ORDER BY ct.category_order, ct.category_name, ct.display_name, ct.user_id;
+                  """
+                : """
+                  SELECT ct.platform, ct.user_id, ct.display_name, ct.remark,
+                         COALESCE(
+                             NULLIF(ct.avatar_url, ''),
+                             (SELECT NULLIF(c.avatar_url, '') FROM hub_chats c
+                               WHERE c.platform = ct.platform AND c.chat_id = ct.user_id
+                               ORDER BY c.last_message_ms DESC LIMIT 1),
+                             ''
+                         ) AS avatar_url,
+                         ct.category_name, ct.category_order
+                  FROM hub_contacts ct
+                  ORDER BY ct.platform, ct.category_order, ct.category_name, ct.display_name, ct.user_id;
+                  """;
 
             await using var cmd = _dataSource.CreateCommand(sql);
             if (filterPlatform)
@@ -711,8 +736,33 @@ namespace AnnaHub.Core.Storage
                                   !string.Equals(platform, HubPlatforms.All, StringComparison.OrdinalIgnoreCase);
 
             string sql = filterPlatform
-                ? "SELECT platform, group_id, name, avatar_url, member_count FROM hub_groups WHERE platform = @platform ORDER BY name, group_id;"
-                : "SELECT platform, group_id, name, avatar_url, member_count FROM hub_groups ORDER BY platform, name, group_id;";
+                ? """
+                  SELECT g.platform, g.group_id, g.name,
+                         COALESCE(
+                             NULLIF(g.avatar_url, ''),
+                             (SELECT NULLIF(c.avatar_url, '') FROM hub_chats c
+                               WHERE c.platform = g.platform AND c.chat_id = g.group_id
+                               ORDER BY c.last_message_ms DESC LIMIT 1),
+                             ''
+                         ) AS avatar_url,
+                         g.member_count
+                  FROM hub_groups g
+                  WHERE g.platform = @platform
+                  ORDER BY g.name, g.group_id;
+                  """
+                : """
+                  SELECT g.platform, g.group_id, g.name,
+                         COALESCE(
+                             NULLIF(g.avatar_url, ''),
+                             (SELECT NULLIF(c.avatar_url, '') FROM hub_chats c
+                               WHERE c.platform = g.platform AND c.chat_id = g.group_id
+                               ORDER BY c.last_message_ms DESC LIMIT 1),
+                             ''
+                         ) AS avatar_url,
+                         g.member_count
+                  FROM hub_groups g
+                  ORDER BY g.platform, g.name, g.group_id;
+                  """;
 
             await using var cmd = _dataSource.CreateCommand(sql);
             if (filterPlatform)

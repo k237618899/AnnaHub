@@ -82,7 +82,7 @@
     renderedChatId: null,
     stickToBottom: true,
     sidebarRaf: 0,
-    collapsedFriendGroups: new Set(),
+    expandedFriendGroups: new Set(),
     historyCursor: null,
     hasMoreHistory: false,
     isLoadingHistory: false,
@@ -571,10 +571,10 @@
       return;
     }
 
-    el.sidebarList.dataset.mode = state.activeTab;
-    clearChildren(el.sidebarList);
-
     if (state.activeTab === 'friends') {
+      el.sidebarList.dataset.mode = 'friends';
+      clearChildren(el.sidebarList);
+
       const items = state.contacts.filter((u) => {
         const plat = (u.platform || window.AnnaHubClient.extractPlatformCode(u.user_id)).toLowerCase();
         if (filter !== 'all' && plat !== filter) return false;
@@ -586,28 +586,39 @@
       });
 
       const groupMap = new Map();
+      const groupOrderMap = new Map();
       for (const u of items) {
         const cat = (u.category_name || '').trim() || '未分組';
-        if (!groupMap.has(cat)) groupMap.set(cat, []);
+        if (!groupMap.has(cat)) {
+          groupMap.set(cat, []);
+          groupOrderMap.set(cat, typeof u.category_order === 'number' ? u.category_order : 0);
+        } else {
+          const curOrder = groupOrderMap.get(cat);
+          const uOrder = typeof u.category_order === 'number' ? u.category_order : 0;
+          if (uOrder < curOrder) groupOrderMap.set(cat, uOrder);
+        }
         groupMap.get(cat).push(u);
       }
 
       const groupNames = Array.from(groupMap.keys()).sort((a, b) => {
         if (a === '未分組' && b !== '未分組') return 1;
         if (b === '未分組' && a !== '未分組') return -1;
+        const oa = groupOrderMap.get(a) || 0;
+        const ob = groupOrderMap.get(b) || 0;
+        if (oa !== ob) return oa - ob;
         return a.localeCompare(b);
       });
 
       for (const groupName of groupNames) {
         const members = groupMap.get(groupName);
-        const isCollapsed = !query && state.collapsedFriendGroups.has(groupName);
+        const isExpanded = !!query || state.expandedFriendGroups.has(groupName);
 
         const header = document.createElement('button');
         header.type = 'button';
         header.className = 'friend-group-header';
         const arrow = document.createElement('span');
         arrow.className = 'friend-group-arrow';
-        arrow.textContent = isCollapsed ? '▸' : '▾';
+        arrow.textContent = isExpanded ? '▾' : '▸';
         const label = document.createElement('span');
         label.textContent = groupName;
         const count = document.createElement('span');
@@ -617,16 +628,16 @@
         header.appendChild(label);
         header.appendChild(count);
         header.addEventListener('click', () => {
-          if (state.collapsedFriendGroups.has(groupName)) {
-            state.collapsedFriendGroups.delete(groupName);
+          if (state.expandedFriendGroups.has(groupName)) {
+            state.expandedFriendGroups.delete(groupName);
           } else {
-            state.collapsedFriendGroups.add(groupName);
+            state.expandedFriendGroups.add(groupName);
           }
           renderSidebar();
         });
         el.sidebarList.appendChild(header);
 
-        if (!isCollapsed) {
+        if (isExpanded) {
           for (const u of members) {
             const title = u.remark || u.display_name || u.user_id;
             const btn = buildDirectoryItem(u.user_id, u.platform, title, u.avatar_url, '');
@@ -649,12 +660,64 @@
         return true;
       });
 
+      if (el.sidebarList.dataset.mode !== 'groups') {
+        clearChildren(el.sidebarList);
+        el.sidebarList.dataset.mode = 'groups';
+      }
+
+      const existingById = new Map();
+      for (const node of Array.from(el.sidebarList.children)) {
+        const id = node.dataset && node.dataset.groupId;
+        if (id) existingById.set(id, node);
+        else node.remove();
+      }
+
+      const keepIds = new Set();
+      let cursor = el.sidebarList.firstElementChild;
       for (const g of items) {
-        const title = g.name || g.group_id;
+        const gid = g.group_id;
+        keepIds.add(gid);
+        const title = g.name || gid;
         const sub = g.member_count ? g.member_count + ' members' : '';
-        const btn = buildDirectoryItem(g.group_id, g.platform, title, g.avatar_url, sub);
-        btn.addEventListener('click', () => openChat(g.group_id, g.platform, title, 'group', g.avatar_url));
-        el.sidebarList.appendChild(btn);
+        const plat = (g.platform || window.AnnaHubClient.extractPlatformCode(gid)).toLowerCase();
+        const meta = window.AnnaHubClient.platformMeta(plat);
+        let btn = existingById.get(gid);
+        if (btn) {
+          btn.classList.toggle('active', state.activeChatId === gid);
+          const titleRow = btn.querySelector('.chat-title-row');
+          if (titleRow) {
+            let badge = titleRow.querySelector('.platform-badge');
+            const wantBadge = state.platformFilter === 'all' && !!plat;
+            if (wantBadge) {
+              if (!badge) {
+                badge = document.createElement('span');
+                badge.className = 'platform-badge';
+                titleRow.insertBefore(badge, titleRow.firstChild);
+              }
+              if (badge.textContent !== meta.short) badge.textContent = meta.short;
+              if (badge.style.background !== meta.color) badge.style.background = meta.color;
+            } else if (badge) {
+              badge.remove();
+            }
+            const titleEl = titleRow.querySelector('.chat-title');
+            if (titleEl && titleEl.textContent !== title) titleEl.textContent = title;
+          }
+          const preview = btn.querySelector('.chat-preview');
+          if (preview && preview.textContent !== sub) preview.textContent = sub;
+        } else {
+          btn = buildDirectoryItem(gid, g.platform, title, g.avatar_url, sub);
+          btn.dataset.groupId = gid;
+          btn.addEventListener('click', () => openChat(gid, g.platform, title, 'group', g.avatar_url));
+        }
+        if (btn !== cursor) {
+          el.sidebarList.insertBefore(btn, cursor);
+        } else {
+          cursor = cursor.nextElementSibling;
+        }
+      }
+
+      for (const [id, node] of existingById.entries()) {
+        if (!keepIds.has(id)) node.remove();
       }
     }
   }
