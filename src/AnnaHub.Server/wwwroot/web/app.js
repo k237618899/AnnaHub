@@ -1131,6 +1131,10 @@
       const existing = state.chats.get(data.chat_id) || {};
       const merged = Object.assign({}, existing, data);
       if (!data.avatar_url && existing.avatar_url) merged.avatar_url = existing.avatar_url;
+      // Preserve unread/pin/mute flags against partial chat.updated payloads whose C# defaults are 0/false.
+      merged.unread_count = Math.max(existing.unread_count || 0, data.unread_count || 0);
+      if (existing.is_pinned && !data.is_pinned) merged.is_pinned = true;
+      if (existing.is_muted && !data.is_muted) merged.is_muted = true;
       state.chats.set(data.chat_id, merged);
       renderSidebar();
       if (state.activeChatId === data.chat_id) updateChatHeader();
