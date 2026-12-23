@@ -32,6 +32,8 @@ services:
       - /root/.config/rclone:/root/.config/rclone
       - media_cache:/app/media-cache
       - tg_data:/data/telegram
+      - onedrive_data:/bridge/onedrive
+      - onedrive_conf:/bridge/onedrive-conf
     depends_on:
       postgres:
         condition: service_healthy
@@ -52,8 +54,23 @@ services:
       - annahub
     restart: unless-stopped
 
+  onedrive:
+    profiles: ["onedrive"]
+    image: driveone/onedrive:latest
+    environment:
+      ONEDRIVE_UID: "${ONEDRIVE_UID:-1000}"
+      ONEDRIVE_GID: "${ONEDRIVE_GID:-1000}"
+      ONEDRIVE_SINGLE_DIRECTORY: "${ONEDRIVE_BRIDGE_DIR:-AnnaTeamsBridge}"
+      ONEDRIVE_VERBOSE: "${ONEDRIVE_VERBOSE:-0}"
+    volumes:
+      - onedrive_conf:/onedrive/conf
+      - onedrive_data:/onedrive/data
+    restart: unless-stopped
+
 volumes:
   pgdata:
   wa_data:
   tg_data:
   media_cache:
+  onedrive_conf:
+  onedrive_data:

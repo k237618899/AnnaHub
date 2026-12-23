@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
 using System.Net;
+using System.Net.Http;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -36,6 +39,12 @@ namespace AnnaHub.Server.Endpoints
         public sealed record PasskeyLoginRequest(string ChallengeId, AuthenticatorAssertionRawResponse Assertion);
         public sealed record AdapterUpsertRequest(bool Enabled, JsonElement Config);
         public sealed record AuthInputRequest(string? Password, string? Code);
+        public sealed record OneDriveAuthCompleteRequest(string? CodeOrUrl);
+
+        private const string OneDriveClientId = "d50ca740-c83f-4d1b-b616-12c519384f0c";
+        private const string OneDriveRedirectUri = "https://login.microsoftonline.com/common/oauth2/nativeclient";
+        private const string OneDriveScope = "Files.ReadWrite Files.ReadWrite.All Sites.ReadWrite.All offline_access";
+        private static readonly HttpClient OneDriveOAuthHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
 
         public static IEndpointRouteBuilder MapAdminEndpoints(this IEndpointRouteBuilder app)
         {
@@ -410,7 +419,139 @@ namespace AnnaHub.Server.Endpoints
                 });
             });
 
+            group.MapGet("/teams/onedrive-auth/url", (HttpContext ctx, AdminAuthService auth) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                string confDir = Environment.GetEnvironmentVariable("ANNAHUB_ONEDRIVE_CONF_DIR") ?? "/bridge/onedrive-conf";
+                bool confDirExists = Directory.Exists(confDir);
+                bool authorized = confDirExists && File.Exists(Path.Combine(confDir, "refresh_token"));
+                string authorizeUrl =
+                    "https://login.microsoftonline.com/common/oauth2/v2.0/authorize" +
+                    $"?client_id={Uri.EscapeDataString(OneDriveClientId)}" +
+                    $"&scope={Uri.EscapeDataString(OneDriveScope)}" +
+                    "&response_type=code" +
+                    $"&redirect_uri={Uri.EscapeDataString(OneDriveRedirectUri)}";
+
+                return Results.Ok(new
+                {
+                    authorized,
+                    confDirExists,
+                    authorizeUrl
+                });
+            });
+
+            group.MapPost("/teams/onedrive-auth/complete", async (
+                OneDriveAuthCompleteRequest req,
+                HttpContext ctx,
+                AdminAuthService auth,
+                CancellationToken ct) =>
+            {
+                if (!auth.IsAuthenticated(ctx))
+                {
+                    return Results.Unauthorized();
+                }
+
+                string code = ExtractOAuthCode(req?.CodeOrUrl);
+                if (string.IsNullOrWhiteSpace(code))
+                {
+                    return Results.BadRequest(new { error = "Please paste the redirect URL containing ?code=... or the authorization code." });
+                }
+
+                using var form = new FormUrlEncodedContent(new Dictionary<string, string>
+                {
+                    ["client_id"] = OneDriveClientId,
+                    ["scope"] = OneDriveScope,
+                    ["code"] = code,
+                    ["redirect_uri"] = OneDriveRedirectUri,
+                    ["grant_type"] = "authorization_code"
+                });
+
+                using var resp = await OneDriveOAuthHttp.PostAsync(
+                    "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+                    form,
+                    ct).ConfigureAwait(false);
+
+                string respBody = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode)
+                {
+                    string errDetail = respBody;
+                    try
+                    {
+                        using var errDoc = JsonDocument.Parse(respBody);
+                        if (errDoc.RootElement.TryGetProperty("error_description", out var ed))
+                        {
+                            errDetail = ed.GetString() ?? respBody;
+                        }
+                    }
+                    catch { }
+                    return Results.BadRequest(new { error = $"Microsoft token exchange failed ({(int)resp.StatusCode}): {errDetail}" });
+                }
+
+                string? refreshToken = null;
+                using (var doc = JsonDocument.Parse(respBody))
+                {
+                    if (doc.RootElement.TryGetProperty("refresh_token", out var rt))
+                    {
+                        refreshToken = rt.GetString();
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(refreshToken))
+                {
+                    return Results.BadRequest(new { error = "Microsoft response did not contain a refresh_token." });
+                }
+
+                string confDir = Environment.GetEnvironmentVariable("ANNAHUB_ONEDRIVE_CONF_DIR") ?? "/bridge/onedrive-conf";
+                Directory.CreateDirectory(confDir);
+                string tokenPath = Path.Combine(confDir, "refresh_token");
+                await File.WriteAllTextAsync(tokenPath, refreshToken.Trim(), new UTF8Encoding(false), ct).ConfigureAwait(false);
+                try
+                {
+                    if (!OperatingSystem.IsWindows())
+                    {
+                        File.SetUnixFileMode(tokenPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+                    }
+                }
+                catch { }
+
+                return Results.Ok(new { ok = true, message = "OneDrive authorized! The onedrive container will pick up the token automatically." });
+            });
+
             return app;
+        }
+
+        private static string ExtractOAuthCode(string? raw)
+        {
+            string s = (raw ?? string.Empty).Trim();
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+
+            if (s.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                s.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Uri.TryCreate(s, UriKind.Absolute, out var uri))
+                {
+                    string query = uri.Query.TrimStart('?');
+                    foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        int eq = part.IndexOf('=');
+                        if (eq > 0 && string.Equals(part.Substring(0, eq), "code", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Uri.UnescapeDataString(part.Substring(eq + 1));
+                        }
+                    }
+                }
+                return string.Empty;
+            }
+
+            if (s.StartsWith("code=", StringComparison.OrdinalIgnoreCase))
+            {
+                return Uri.UnescapeDataString(s.Substring(5));
+            }
+            return s;
         }
 
         public static IPlatformAdapter? CreateBuiltInAdapter(
