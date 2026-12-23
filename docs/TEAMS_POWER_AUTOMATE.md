@@ -66,6 +66,16 @@
 
 若未設定此步驟，入站圖片仍會安全顯示為 `[image]` 文字。
 
+### （選配）同步 Teams 聯絡人頭像（`avatars/`）
+
+`TeamsHubAdapter` 已支援自動讀取 `/AnnaTeamsBridge/avatars/` 內的使用者頭像並存入永久頭像區（`avatar_*`）：
+1. 在 Flow 1（或另一條低頻率例如每 6–24 小時的 `计划` 流）對已知聯絡人 AAD `userId` 呼叫：
+   - **URI**：`https://graph.microsoft.com/v1.0/users/{userId}/photo/$value`
+   - **方法**：`GET`
+2. 將回傳內容直接存為 `/AnnaTeamsBridge/avatars/{userId}.jpg`（或 JSON `{ "contentType": "image/jpeg", "contentBytes": "..." }` 存成 `{userId}.json`）。
+
+> 若尚未設定 `avatars/` 同步，Web 版會自動使用依名稱雜湊產生的彩色圓形首字母頭像。
+
 ---
 
 ## 步驟二：建立 Flow 2（發送訊息回 Teams）

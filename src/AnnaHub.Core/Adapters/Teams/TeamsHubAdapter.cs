@@ -62,6 +62,8 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly IHubMediaStore? _mediaStore;
         private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
         private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _avatarModtimes = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string> _avatarUrls = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _chatTitles = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenMessageKeys = new(StringComparer.Ordinal);
         private readonly HashSet<string> _selfNames = new(StringComparer.OrdinalIgnoreCase);
@@ -283,11 +285,87 @@ namespace AnnaHub.Core.Adapters.Teams
                     {
                         if (sb.Length > 0) sb.Append(' ');
                         sb.Append($"[attachment: {name}]");
+                        continue;
+                    }
+
+                    string? contentType = att["contentType"]?.Value<string>();
+                    if (!string.IsNullOrEmpty(contentType) && contentType.Contains("card", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string cardText = ExtractCardText(att["content"]);
+                        if (!string.IsNullOrEmpty(cardText))
+                        {
+                            if (sb.Length > 0) sb.Append('\n');
+                            sb.Append(cardText);
+                        }
+                        else
+                        {
+                            if (sb.Length > 0) sb.Append(' ');
+                            sb.Append("[card]");
+                        }
                     }
                 }
             }
 
             return sb.ToString().Trim();
+        }
+
+        private static string ExtractCardText(JToken? contentToken)
+        {
+            if (contentToken == null) return string.Empty;
+            JToken? parsed = contentToken;
+            if (contentToken.Type == JTokenType.String)
+            {
+                string raw = contentToken.Value<string>() ?? string.Empty;
+                if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+                try
+                {
+                    parsed = JToken.Parse(raw);
+                }
+                catch
+                {
+                    return raw.Length > 300 ? raw.Substring(0, 300) + "..." : raw;
+                }
+            }
+
+            var lines = new List<string>();
+            CollectCardStrings(parsed, lines, 0);
+            var joined = string.Join("\n", lines.Where(l => !string.IsNullOrWhiteSpace(l)).Distinct());
+            return joined.Length > 600 ? joined.Substring(0, 600) + "..." : joined;
+        }
+
+        private static void CollectCardStrings(JToken? node, List<string> lines, int depth)
+        {
+            if (node == null || depth > 8 || lines.Count >= 16) return;
+            if (node is JObject obj)
+            {
+                string? title = obj["title"]?.Value<string>();
+                string? subtitle = obj["subtitle"]?.Value<string>();
+                string? text = obj["text"]?.Value<string>();
+                string? val = obj["value"]?.Value<string>();
+                string? type = obj["type"]?.Value<string>();
+
+                if (string.Equals(type, "Fact", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(title) && !string.IsNullOrWhiteSpace(val))
+                {
+                    lines.Add($"{title}: {val}");
+                    return;
+                }
+                if (!string.IsNullOrWhiteSpace(title)) lines.Add(title.Trim());
+                if (!string.IsNullOrWhiteSpace(subtitle)) lines.Add(subtitle.Trim());
+                if (!string.IsNullOrWhiteSpace(text)) lines.Add(text.Trim());
+
+                if (obj["body"] != null) CollectCardStrings(obj["body"], lines, depth + 1);
+                if (obj["items"] != null) CollectCardStrings(obj["items"], lines, depth + 1);
+                if (obj["columns"] != null) CollectCardStrings(obj["columns"], lines, depth + 1);
+                if (obj["facts"] != null) CollectCardStrings(obj["facts"], lines, depth + 1);
+            }
+            else if (node is JArray arr)
+            {
+                foreach (var child in arr)
+                {
+                    CollectCardStrings(child, lines, depth + 1);
+                    if (lines.Count >= 16) break;
+                }
+            }
         }
 
         private async Task<List<HubSegmentDto>> ExtractHostedContentImagesAsync(JArray? hostedContents, string rawMid, CancellationToken ct)
@@ -513,6 +591,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     }
                 }
 
+                await SyncAvatarsFromBridgeAsync(ct).ConfigureAwait(false);
                 var modtimes = await ListBridgeModtimesAsync("msgs", ct).ConfigureAwait(false);
                 var contacts = new List<HubContactDto>();
                 var groups = new List<HubGroupDto>();
@@ -656,7 +735,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             MessageId = $"teams:{rawMid}",
                             SenderId = $"teams:{senderAad}",
                             SenderName = senderName,
-                            SenderAvatarUrl = string.Empty,
+                            SenderAvatarUrl = GetTeamsAvatarUrl(senderAad),
                             Timestamp = tsMs,
                             IsOutgoing = isSelf,
                             Segments = segments
@@ -694,13 +773,14 @@ namespace AnnaHub.Core.Adapters.Teams
                             preview = $"{latestMsg.SenderName}: {preview}";
                         }
 
+                        string chatAvatarUrl = isOneOnOne ? GetTeamsAvatarUrl(previewUser?["id"]?.ToString()) : string.Empty;
                         var chatDto = new HubChatDto
                         {
                             Platform = Platform,
                             ChatId = chatId,
                             ChatType = isOneOnOne ? "private" : "group",
                             Title = title,
-                            AvatarUrl = string.Empty,
+                            AvatarUrl = chatAvatarUrl,
                             LastMessageId = latestMsg.MessageId,
                             LastMessagePreview = preview,
                             LastMessageTime = latestMsg.Timestamp
@@ -725,6 +805,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             Platform = Platform,
                             UserId = chatId,
                             DisplayName = title,
+                            AvatarUrl = GetTeamsAvatarUrl(previewUser?["id"]?.ToString()),
                             CategoryName = "MS-Teams",
                             CategoryOrder = 999
                         });
@@ -759,8 +840,110 @@ namespace AnnaHub.Core.Adapters.Teams
             }
         }
 
+        private string GetTeamsAvatarUrl(string? aadId)
+        {
+            if (string.IsNullOrWhiteSpace(aadId)) return string.Empty;
+            string clean = StripPrefix(aadId).Trim();
+            return _avatarUrls.TryGetValue(clean, out var url) ? url : string.Empty;
+        }
+
+        private async Task SyncAvatarsFromBridgeAsync(CancellationToken ct)
+        {
+            if (_mediaStore is not MediaProxyService proxy) return;
+            var modtimes = await ListBridgeModtimesAsync("avatars", ct).ConfigureAwait(false);
+            if (modtimes.Count == 0) return;
+
+            foreach (var kv in modtimes)
+            {
+                string fname = kv.Key;
+                string remoteMod = kv.Value;
+                if (!string.IsNullOrEmpty(remoteMod) &&
+                    _avatarModtimes.TryGetValue(fname, out var cachedMod) &&
+                    cachedMod == remoteMod)
+                {
+                    continue;
+                }
+
+                string ext = Path.GetExtension(fname).ToLowerInvariant();
+                if (ext != ".jpg" && ext != ".jpeg" && ext != ".png" && ext != ".json") continue;
+                string aadId = Path.GetFileNameWithoutExtension(fname);
+                if (string.IsNullOrWhiteSpace(aadId)) continue;
+
+                try
+                {
+                    byte[]? bytes = null;
+                    string mime = "image/jpeg";
+                    if (ext == ".json")
+                    {
+                        string? raw = await ReadBridgeTextAsync($"avatars/{fname}", ct).ConfigureAwait(false);
+                        if (string.IsNullOrWhiteSpace(raw)) continue;
+                        var tok = DecodeBomJson(raw);
+                        string? b64 = tok?["contentBytes"]?.Value<string>() ?? tok?["$content"]?.Value<string>();
+                        mime = tok?["contentType"]?.Value<string>() ?? tok?["$content-type"]?.Value<string>() ?? "image/jpeg";
+                        if (string.IsNullOrWhiteSpace(b64)) continue;
+                        int comma = b64.IndexOf(',');
+                        bytes = Convert.FromBase64String(comma >= 0 ? b64.Substring(comma + 1) : b64);
+                    }
+                    else
+                    {
+                        string localPath = Path.Combine(_bridgeRoot, "avatars", fname);
+                        if (!_useRclone && File.Exists(localPath))
+                        {
+                            bytes = await File.ReadAllBytesAsync(localPath, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            string? tmp = Path.Combine(Path.GetTempPath(), $"teams_av_{Guid.NewGuid():N}{ext}");
+                            try
+                            {
+                                string remote = $"{_bridgeRoot.TrimEnd('/')}/avatars/{fname}";
+                                var psi = new ProcessStartInfo("rclone", $"copyto --disable-http2 \"{remote}\" \"{tmp}\"")
+                                {
+                                    RedirectStandardOutput = true,
+                                    RedirectStandardError = true,
+                                    UseShellExecute = false
+                                };
+                                using var p = Process.Start(psi);
+                                if (p != null)
+                                {
+                                    using var reg = ct.Register(() => { try { p.Kill(true); } catch { } });
+                                    await p.WaitForExitAsync(ct).ConfigureAwait(false);
+                                    if (p.ExitCode == 0 && File.Exists(tmp))
+                                    {
+                                        bytes = await File.ReadAllBytesAsync(tmp, ct).ConfigureAwait(false);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                            }
+                        }
+                        mime = ext == ".png" ? "image/png" : "image/jpeg";
+                    }
+
+                    if (bytes == null || bytes.Length == 0) continue;
+                    await using var ms = new MemoryStream(bytes);
+                    var (_, url) = await proxy.SaveUploadAsync(ms, $"avatar_teams_{aadId}{(mime.Contains("png") ? ".png" : ".jpg")}", mime, ct, persistent: true).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(url))
+                    {
+                        _avatarUrls[aadId] = url;
+                        if (!string.IsNullOrEmpty(remoteMod)) _avatarModtimes[fname] = remoteMod;
+                    }
+                }
+                catch
+                {
+                    // Skip unreadable avatar files
+                }
+            }
+        }
+
         private static JObject? ExtractUserObject(JObject? msg)
-            => (msg?["from"] as JObject)?["user"] as JObject;
+        {
+            var from = msg?["from"] as JObject;
+            if (from == null) return null;
+            return (from["user"] as JObject) ?? (from["application"] as JObject);
+        }
 
         private bool IsSelfUser(JObject? userObj)
         {
