@@ -1,0 +1,1344 @@
+(function () {
+  'use strict';
+
+  const PREFS_KEY = 'anna_web_prefs';
+  const COMMON_EMOJIS = [
+    '😀', '😄', '😁', '😆', '😂', '🤣', '😊', '😍',
+    '😘', '😎', '🤔', '😅', '😭', '😤', '😴', '🥳',
+    '👍', '👎', '👏', '🙏', '👌', '🤝', '❤️', '💜',
+    '🔥', '✨', '🎉', '🐾', '☕', '🍵', '🎵', '📌'
+  ];
+
+  const el = {
+    loginOverlay: document.getElementById('login-overlay'),
+    loginForm: document.getElementById('login-form'),
+    loginServerUrl: document.getElementById('login-server-url'),
+    loginToken: document.getElementById('login-token'),
+    loginError: document.getElementById('login-error'),
+    loginSubmit: document.getElementById('login-submit'),
+
+    appShell: document.getElementById('app-shell'),
+    mobileBackBtn: document.getElementById('mobile-back-btn'),
+    selfAvatar: document.getElementById('self-avatar'),
+    selfName: document.getElementById('self-name'),
+    statusDot: document.getElementById('status-dot'),
+    statusText: document.getElementById('status-text'),
+    syncBtn: document.getElementById('sync-btn'),
+    settingsBtn: document.getElementById('settings-btn'),
+    logoutBtn: document.getElementById('logout-btn'),
+
+    workspace: document.getElementById('workspace'),
+    navTabs: Array.from(document.querySelectorAll('.nav-tab')),
+    searchInput: document.getElementById('search-input'),
+    filterChips: document.getElementById('filter-chips'),
+    sidebarList: document.getElementById('sidebar-list'),
+
+    chatHeader: document.getElementById('chat-header'),
+    chatHeaderTitle: document.getElementById('chat-header-title'),
+    chatHeaderSub: document.getElementById('chat-header-sub'),
+    muteChatBtn: document.getElementById('mute-chat-btn'),
+    pinChatBtn: document.getElementById('pin-chat-btn'),
+    olderBtn: document.getElementById('older-btn'),
+    emptyState: document.getElementById('empty-state'),
+    messagesScroll: document.getElementById('messages-scroll'),
+    replyBar: document.getElementById('reply-bar'),
+    replyBarText: document.getElementById('reply-bar-text'),
+    replyCancelBtn: document.getElementById('reply-cancel-btn'),
+    popoverPanel: document.getElementById('popover-panel'),
+    composer: document.getElementById('composer'),
+    emojiBtn: document.getElementById('emoji-btn'),
+    attachBtn: document.getElementById('attach-btn'),
+    voiceBtn: document.getElementById('voice-btn'),
+    fileInput: document.getElementById('file-input'),
+    composerInput: document.getElementById('composer-input'),
+    sendBtn: document.getElementById('send-btn'),
+
+    settingsModal: document.getElementById('settings-modal'),
+    settingsCloseBtn: document.getElementById('settings-close-btn'),
+    settingMuteGroups: document.getElementById('setting-mute-groups'),
+    settingNotifications: document.getElementById('setting-notifications'),
+    settingServerDisplay: document.getElementById('setting-server-display'),
+    settingRequestNotif: document.getElementById('setting-request-notif'),
+
+    lightboxModal: document.getElementById('lightbox-modal'),
+    lightboxCloseBtn: document.getElementById('lightbox-close-btn'),
+    lightboxImg: document.getElementById('lightbox-img'),
+    toastBanner: document.getElementById('toast-banner')
+  };
+
+  const state = {
+    prefs: loadPrefs(),
+    platforms: [],
+    chats: new Map(),      // chat_id -> HubChatDto
+    contacts: [],
+    groups: [],
+    messages: new Map(),   // chat_id -> HubMessageDto[]
+    activeTab: 'chats',
+    platformFilter: 'all',
+    searchQuery: '',
+    activeChatId: null,
+    activeChatPlatform: null,
+    historyCursor: null,
+    hasMoreHistory: false,
+    isLoadingHistory: false,
+    openGen: 0,
+    replyTarget: null,
+    stickers: [],
+    stickersLoaded: false,
+    popoverMode: null,     // null | 'emoji' | 'sticker'
+    recorder: null,
+    recordChunks: [],
+    recordStream: null,
+    toastTimer: null
+  };
+
+  const client = new window.AnnaHubClient({
+    onEvent: handleHubEvent,
+    onStatusChange: handleStatusChange
+  });
+
+  function loadPrefs() {
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        return {
+          muteGroups: parsed.muteGroups !== false,
+          notifications: parsed.notifications !== false
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { muteGroups: true, notifications: true };
+  }
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(state.prefs));
+    } catch {
+      // ignore
+    }
+  }
+
+  function showToast(text, durationMs) {
+    if (!text) return;
+    el.toastBanner.textContent = text;
+    el.toastBanner.classList.remove('hidden');
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.toastBanner.classList.add('hidden');
+      state.toastTimer = null;
+    }, durationMs || 2600);
+  }
+
+  function clearChildren(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function formatTime(ms) {
+    if (!ms || ms <= 0) return '';
+    const d = new Date(ms);
+    if (isNaN(d.getTime())) return '';
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    if (sameDay) return hh + ':' + mm;
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + hh + ':' + mm;
+  }
+
+  function buildInitial(title) {
+    const t = (title || '?').trim();
+    return t ? t.charAt(0).toUpperCase() : '?';
+  }
+
+  function createAvatarElement(rawAvatarUrl, title, className) {
+    const box = document.createElement('div');
+    box.className = className || 'avatar';
+    const initial = buildInitial(title);
+    const resolved = client.resolveMediaUrl(rawAvatarUrl);
+
+    if (!resolved) {
+      box.textContent = initial;
+      return box;
+    }
+
+    const img = document.createElement('img');
+    img.src = resolved;
+    img.alt = title || '';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => {
+      clearChildren(box);
+      box.textContent = initial;
+    });
+    box.appendChild(img);
+    return box;
+  }
+
+  function buildPreview(segments) {
+    if (!Array.isArray(segments) || segments.length === 0) return '';
+    const parts = [];
+    for (const seg of segments) {
+      if (!seg) continue;
+      if (seg.type === 'text' && seg.text) parts.push(seg.text);
+      else if (seg.type === 'image') parts.push('[Image]');
+      else if (seg.type === 'video') parts.push('[Video]');
+      else if (seg.type === 'audio') parts.push('[Voice]');
+      else if (seg.type === 'file') parts.push('[File]');
+      else if (seg.type === 'reply') parts.push('[Reply]');
+      else if (seg.type === 'forward') parts.push('[Forward]');
+    }
+    return parts.join(' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function handleStatusChange(status, detail) {
+    el.statusDot.classList.remove('connected', 'error');
+    if (status === 'connected') {
+      el.statusDot.classList.add('connected');
+      el.statusText.textContent = 'Connected';
+    } else if (status === 'connecting') {
+      el.statusText.textContent = 'Connecting...';
+    } else if (status === 'reconnecting') {
+      el.statusText.textContent = detail || 'Reconnecting...';
+    } else if (status === 'error') {
+      el.statusDot.classList.add('error');
+      el.statusText.textContent = detail || 'Error';
+    } else {
+      el.statusText.textContent = 'Offline';
+    }
+  }
+
+  async function performLogin(serverUrl, token, isAuto) {
+    el.loginError.classList.add('hidden');
+    el.loginSubmit.disabled = true;
+    el.loginSubmit.textContent = '連線中...';
+
+    try {
+      await client.connect({ serverUrl, token });
+      client.saveConfig({ serverUrl, token });
+      el.loginOverlay.classList.add('hidden');
+      el.appShell.classList.remove('hidden');
+      el.settingServerDisplay.textContent = client.origin;
+      await syncAll();
+    } catch (err) {
+      const msg = err && err.message ? err.message : '無法連線至伺服器';
+      el.loginError.textContent = msg;
+      el.loginError.classList.remove('hidden');
+      if (isAuto) {
+        el.loginOverlay.classList.remove('hidden');
+        el.appShell.classList.add('hidden');
+      }
+    } finally {
+      el.loginSubmit.disabled = false;
+      el.loginSubmit.textContent = '連線登入';
+    }
+  }
+
+  async function syncAll() {
+    el.syncBtn.disabled = true;
+    try {
+      const [platforms, chatsPage, contacts, groups] = await Promise.all([
+        client.call('platforms.list', null, {}).catch(() => []),
+        client.call('chats.list', 'all', { limit: 200 }).catch(() => ({ items: [] })),
+        client.call('contacts.list', 'all', {}).catch(() => []),
+        client.call('groups.list', 'all', {}).catch(() => [])
+      ]);
+
+      state.platforms = Array.isArray(platforms) ? platforms : [];
+      state.contacts = Array.isArray(contacts) ? contacts : [];
+      state.groups = Array.isArray(groups) ? groups : [];
+
+      const chatItems = chatsPage && Array.isArray(chatsPage.items) ? chatsPage.items : [];
+      for (const c of chatItems) {
+        if (!c || !c.chat_id) continue;
+        state.chats.set(c.chat_id, c);
+      }
+
+      updateSelfHeader();
+      renderFilterChips();
+      renderSidebar();
+      if (state.activeChatId) updateChatHeader();
+    } finally {
+      el.syncBtn.disabled = false;
+    }
+  }
+
+  function updateSelfHeader() {
+    const primary = state.platforms.find((p) => p && p.connected && (p.self_name || p.self_id)) || state.platforms[0];
+    if (primary) {
+      const label = primary.self_name || primary.self_id || 'AnnaNext';
+      el.selfName.textContent = label;
+      el.selfAvatar.textContent = buildInitial(label);
+    } else {
+      el.selfName.textContent = 'AnnaNext';
+      el.selfAvatar.textContent = 'A';
+    }
+  }
+
+  function getKnownPlatformCodes() {
+    const set = new Set();
+    for (const p of state.platforms) {
+      if (p && p.platform) set.add(String(p.platform).toLowerCase());
+    }
+    for (const c of state.chats.values()) {
+      const code = (c.platform || window.AnnaHubClient.extractPlatformCode(c.chat_id)).toLowerCase();
+      if (code) set.add(code);
+    }
+    return Array.from(set);
+  }
+
+  function renderFilterChips() {
+    clearChildren(el.filterChips);
+    const codes = ['all', ...getKnownPlatformCodes()];
+    if (state.platformFilter !== 'all' && !codes.includes(state.platformFilter)) {
+      state.platformFilter = 'all';
+    }
+
+    for (const code of codes) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chip' + (state.platformFilter === code ? ' active' : '');
+      btn.textContent = code === 'all' ? 'All' : window.AnnaHubClient.platformMeta(code).label;
+      btn.addEventListener('click', () => {
+        state.platformFilter = code;
+        renderFilterChips();
+        renderSidebar();
+      });
+      el.filterChips.appendChild(btn);
+    }
+  }
+
+  function renderSidebar() {
+    clearChildren(el.sidebarList);
+    const query = state.searchQuery.trim().toLowerCase();
+    const filter = state.platformFilter;
+
+    if (state.activeTab === 'chats') {
+      const items = Array.from(state.chats.values()).filter((c) => {
+        const plat = (c.platform || window.AnnaHubClient.extractPlatformCode(c.chat_id)).toLowerCase();
+        if (filter !== 'all' && plat !== filter) return false;
+        if (query) {
+          const title = (c.title || '').toLowerCase();
+          const id = (c.chat_id || '').toLowerCase();
+          if (!title.includes(query) && !id.includes(query)) return false;
+        }
+        return true;
+      });
+
+      items.sort((a, b) => {
+        if (!!a.is_pinned !== !!b.is_pinned) return a.is_pinned ? -1 : 1;
+        return (b.last_message_time || 0) - (a.last_message_time || 0);
+      });
+
+      for (const chat of items) {
+        el.sidebarList.appendChild(buildChatItem(chat));
+      }
+      return;
+    }
+
+    if (state.activeTab === 'friends') {
+      const items = state.contacts.filter((u) => {
+        const plat = (u.platform || window.AnnaHubClient.extractPlatformCode(u.user_id)).toLowerCase();
+        if (filter !== 'all' && plat !== filter) return false;
+        if (query) {
+          const name = ((u.remark || '') + ' ' + (u.display_name || '') + ' ' + (u.user_id || '')).toLowerCase();
+          if (!name.includes(query)) return false;
+        }
+        return true;
+      });
+
+      for (const u of items) {
+        const title = u.remark || u.display_name || u.user_id;
+        const btn = buildDirectoryItem(u.user_id, u.platform, title, u.avatar_url, u.category_name || '');
+        btn.addEventListener('click', () => openChat(u.user_id, u.platform, title, 'private', u.avatar_url));
+        el.sidebarList.appendChild(btn);
+      }
+      return;
+    }
+
+    if (state.activeTab === 'groups') {
+      const items = state.groups.filter((g) => {
+        const plat = (g.platform || window.AnnaHubClient.extractPlatformCode(g.group_id)).toLowerCase();
+        if (filter !== 'all' && plat !== filter) return false;
+        if (query) {
+          const name = ((g.name || '') + ' ' + (g.group_id || '')).toLowerCase();
+          if (!name.includes(query)) return false;
+        }
+        return true;
+      });
+
+      for (const g of items) {
+        const title = g.name || g.group_id;
+        const sub = g.member_count ? g.member_count + ' members' : '';
+        const btn = buildDirectoryItem(g.group_id, g.platform, title, g.avatar_url, sub);
+        btn.addEventListener('click', () => openChat(g.group_id, g.platform, title, 'group', g.avatar_url));
+        el.sidebarList.appendChild(btn);
+      }
+    }
+  }
+
+  function buildChatItem(chat) {
+    const plat = (chat.platform || window.AnnaHubClient.extractPlatformCode(chat.chat_id)).toLowerCase();
+    const meta = window.AnnaHubClient.platformMeta(plat);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chat-item' + (state.activeChatId === chat.chat_id ? ' active' : '');
+    btn.addEventListener('click', () => openChat(chat.chat_id, plat, chat.title, chat.chat_type, chat.avatar_url));
+
+    btn.appendChild(createAvatarElement(chat.avatar_url, chat.title || chat.chat_id, 'avatar'));
+
+    const metaBox = document.createElement('div');
+    metaBox.className = 'chat-meta';
+
+    const titleRow = document.createElement('div');
+    titleRow.className = 'chat-title-row';
+
+    if (state.platformFilter === 'all' && plat) {
+      const badge = document.createElement('span');
+      badge.className = 'platform-badge';
+      badge.style.background = meta.color;
+      badge.textContent = meta.short;
+      titleRow.appendChild(badge);
+    }
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'chat-title';
+    titleEl.textContent = chat.title || chat.chat_id;
+    titleRow.appendChild(titleEl);
+    metaBox.appendChild(titleRow);
+
+    const preview = document.createElement('div');
+    preview.className = 'chat-preview';
+    preview.textContent = chat.last_message_preview || '';
+    metaBox.appendChild(preview);
+
+    btn.appendChild(metaBox);
+
+    const side = document.createElement('div');
+    side.className = 'chat-side';
+
+    const timeEl = document.createElement('span');
+    timeEl.className = 'chat-time';
+    timeEl.textContent = formatTime(chat.last_message_time);
+    side.appendChild(timeEl);
+
+    const ind = document.createElement('div');
+    ind.className = 'chat-indicators';
+    if (chat.is_muted) {
+      const mute = document.createElement('span');
+      mute.className = 'mute-icon';
+      mute.textContent = '🔇';
+      ind.appendChild(mute);
+    }
+    if (chat.unread_count > 0) {
+      const unread = document.createElement('span');
+      unread.className = 'unread-pill';
+      unread.textContent = String(chat.unread_count > 999 ? '999+' : chat.unread_count);
+      ind.appendChild(unread);
+    }
+    side.appendChild(ind);
+    btn.appendChild(side);
+
+    return btn;
+  }
+
+  function buildDirectoryItem(id, platform, title, avatarUrl, subtitle) {
+    const plat = (platform || window.AnnaHubClient.extractPlatformCode(id)).toLowerCase();
+    const meta = window.AnnaHubClient.platformMeta(plat);
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'chat-item';
+    btn.appendChild(createAvatarElement(avatarUrl, title, 'avatar'));
+
+    const metaBox = document.createElement('div');
+    metaBox.className = 'chat-meta';
+    const titleRow = document.createElement('div');
+    titleRow.className = 'chat-title-row';
+
+    if (plat) {
+      const badge = document.createElement('span');
+      badge.className = 'platform-badge';
+      badge.style.background = meta.color;
+      badge.textContent = meta.short;
+      titleRow.appendChild(badge);
+    }
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'chat-title';
+    titleEl.textContent = title;
+    titleRow.appendChild(titleEl);
+    metaBox.appendChild(titleRow);
+
+    if (subtitle) {
+      const subEl = document.createElement('div');
+      subEl.className = 'chat-preview';
+      subEl.textContent = subtitle;
+      metaBox.appendChild(subEl);
+    }
+
+    btn.appendChild(metaBox);
+    return btn;
+  }
+
+  function updateChatHeader() {
+    if (!state.activeChatId) return;
+    const chat = state.chats.get(state.activeChatId);
+    const plat = (chat && chat.platform) || state.activeChatPlatform || window.AnnaHubClient.extractPlatformCode(state.activeChatId);
+    el.chatHeaderTitle.textContent = (chat && chat.title) || state.activeChatId;
+    el.chatHeaderSub.textContent = window.AnnaHubClient.platformMeta(plat).label;
+    el.muteChatBtn.classList.toggle('active', !!(chat && chat.is_muted));
+    el.pinChatBtn.classList.toggle('active', !!(chat && chat.is_pinned));
+    el.olderBtn.classList.toggle('hidden', !state.hasMoreHistory);
+    el.olderBtn.disabled = state.isLoadingHistory;
+    el.olderBtn.textContent = state.isLoadingHistory ? 'Loading...' : 'Older';
+  }
+
+  async function openChat(chatId, platform, title, chatType, avatarUrl) {
+    if (!chatId) return;
+    state.openGen += 1;
+    const gen = state.openGen;
+
+    const plat = (platform || window.AnnaHubClient.extractPlatformCode(chatId)).toLowerCase();
+    state.activeChatId = chatId;
+    state.activeChatPlatform = plat;
+    state.historyCursor = null;
+    state.hasMoreHistory = false;
+    state.isLoadingHistory = false;
+    clearReplyTarget();
+    closePopover();
+
+    if (!state.chats.has(chatId)) {
+      state.chats.set(chatId, {
+        platform: plat,
+        chat_id: chatId,
+        chat_type: chatType || (window.AnnaHubClient.isGroupLike('', chatId) ? 'group' : 'private'),
+        title: title || chatId,
+        avatar_url: avatarUrl || '',
+        last_message_preview: '',
+        last_message_time: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: false
+      });
+    }
+
+    const chat = state.chats.get(chatId);
+    if (chat && chat.unread_count > 0) {
+      chat.unread_count = 0;
+      client.call('chats.mark_read', plat, { chat_id: chatId }).catch(() => {});
+    }
+
+    el.workspace.classList.add('chat-open');
+    el.appShell.classList.add('chat-open');
+    el.emptyState.classList.add('hidden');
+    el.chatHeader.classList.remove('hidden');
+    el.messagesScroll.classList.remove('hidden');
+    el.composer.classList.remove('hidden');
+
+    renderSidebar();
+    renderMessages(true);
+    updateChatHeader();
+
+    await loadHistoryPage(gen, false);
+    if (gen === state.openGen && window.innerWidth >= 768) {
+      el.composerInput.focus();
+    }
+  }
+
+  async function loadHistoryPage(gen, prepend) {
+    if (!state.activeChatId || state.isLoadingHistory) return;
+    const chatId = state.activeChatId;
+    const plat = state.activeChatPlatform;
+
+    state.isLoadingHistory = true;
+    updateChatHeader();
+
+    const prevScrollHeight = el.messagesScroll.scrollHeight;
+    const prevScrollTop = el.messagesScroll.scrollTop;
+
+    try {
+      const params = { chat_id: chatId, limit: 20 };
+      if (prepend && state.historyCursor) {
+        params.cursor = state.historyCursor;
+      }
+
+      const page = await client.call('messages.history', plat, params);
+      if (gen !== state.openGen || state.activeChatId !== chatId) return;
+
+      const items = page && Array.isArray(page.items) ? page.items : [];
+      state.historyCursor = page && page.next_cursor ? page.next_cursor : null;
+      state.hasMoreHistory = !!(page && page.has_more);
+
+      mergeMessages(chatId, items);
+      renderMessages(!prepend);
+
+      if (prepend) {
+        const delta = el.messagesScroll.scrollHeight - prevScrollHeight;
+        el.messagesScroll.scrollTop = prevScrollTop + Math.max(0, delta);
+      }
+    } catch (err) {
+      if (gen === state.openGen) {
+        showToast('載入訊息失敗：' + (err && err.message ? err.message : '未知錯誤'));
+      }
+    } finally {
+      if (gen === state.openGen) {
+        state.isLoadingHistory = false;
+        updateChatHeader();
+      }
+    }
+  }
+
+  function mergeMessages(chatId, incoming) {
+    const existing = state.messages.get(chatId) || [];
+    const byId = new Map();
+    for (const m of existing) {
+      if (m && m.message_id) byId.set(m.message_id, m);
+    }
+    for (const m of incoming) {
+      if (m && m.message_id) byId.set(m.message_id, m);
+    }
+    const merged = Array.from(byId.values());
+    merged.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
+    state.messages.set(chatId, merged);
+  }
+
+  function renderMessages(scrollToBottom) {
+    clearChildren(el.messagesScroll);
+    const list = state.messages.get(state.activeChatId) || [];
+    for (const msg of list) {
+      el.messagesScroll.appendChild(buildMessageRow(msg));
+    }
+    if (scrollToBottom) {
+      el.messagesScroll.scrollTop = el.messagesScroll.scrollHeight;
+    }
+  }
+
+  function buildMessageRow(msg) {
+    const row = document.createElement('div');
+    row.className = 'msg-row' + (msg.is_outgoing ? ' out' : '');
+
+    row.appendChild(createAvatarElement(msg.sender_avatar_url, msg.sender_name || msg.sender_id, 'msg-avatar'));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'msg-bubble-wrap';
+
+    const meta = document.createElement('div');
+    meta.className = 'msg-meta';
+    const sender = document.createElement('span');
+    sender.textContent = msg.sender_name || msg.sender_id || '';
+    const time = document.createElement('span');
+    time.textContent = formatTime(msg.timestamp);
+    meta.appendChild(sender);
+    meta.appendChild(time);
+    wrap.appendChild(meta);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-bubble' + (msg.is_recalled ? ' msg-recalled' : '');
+
+    if (msg.is_recalled) {
+      bubble.textContent = '[訊息已撤回]';
+    } else {
+      const segs = Array.isArray(msg.segments) ? msg.segments : [];
+      if (segs.length === 0) {
+        bubble.textContent = '';
+      }
+      for (const seg of segs) {
+        const node = buildSegmentElement(msg, seg);
+        if (node) bubble.appendChild(node);
+      }
+    }
+
+    wrap.appendChild(bubble);
+
+    if (!msg.is_recalled && msg.message_id) {
+      const replyBtn = document.createElement('button');
+      replyBtn.type = 'button';
+      replyBtn.className = 'msg-reply-btn';
+      replyBtn.textContent = 'Reply';
+      replyBtn.addEventListener('click', () => setReplyTarget(msg));
+      wrap.appendChild(replyBtn);
+    }
+
+    row.appendChild(wrap);
+    return row;
+  }
+
+  function buildSegmentElement(msg, seg) {
+    if (!seg) return null;
+
+    if (seg.type === 'text') {
+      const span = document.createElement('span');
+      span.textContent = seg.text || '';
+      return span;
+    }
+
+    if (seg.type === 'reply') {
+      const box = document.createElement('div');
+      box.className = 'msg-reply';
+      box.textContent = '回覆 ' + (seg.target_name || seg.target_id || '') + (seg.text ? '：' + seg.text : '');
+      return box;
+    }
+
+    if (seg.type === 'image') {
+      return buildImageSegment(msg, seg);
+    }
+
+    if (seg.type === 'video') {
+      return buildOnDemandMediaSegment(msg, seg, 'video', '點擊載入影片');
+    }
+
+    if (seg.type === 'audio') {
+      return buildOnDemandMediaSegment(msg, seg, 'audio', '點擊載入語音');
+    }
+
+    if (seg.type === 'file') {
+      const resolved = client.resolveMediaUrl(seg.url);
+      if (resolved) {
+        const a = document.createElement('a');
+        a.className = 'msg-file';
+        a.href = resolved;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.textContent = '📎 ' + (seg.file_name || '下載檔案');
+        return a;
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'msg-media-btn';
+      btn.textContent = '📎 ' + (seg.file_name || '解析檔案');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        try {
+          const fresh = await resolveSegmentMedia(msg, seg, true);
+          if (fresh) window.open(fresh, '_blank', 'noopener,noreferrer');
+          else showToast('無法取得檔案連結');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      return btn;
+    }
+
+    if (seg.text) {
+      const span = document.createElement('span');
+      span.textContent = seg.text;
+      return span;
+    }
+    return null;
+  }
+
+  function buildImageSegment(msg, seg) {
+    const holder = document.createElement('div');
+    const url = client.resolveMediaUrl(seg.url);
+
+    const renderRetry = () => {
+      clearChildren(holder);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'msg-media-btn';
+      btn.textContent = '🖼 圖片載入失敗，點擊重試';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '重新載入中...';
+        try {
+          const fresh = await resolveSegmentMedia(msg, seg, false);
+          if (fresh) {
+            seg.url = fresh;
+            renderImg(fresh);
+          } else {
+            btn.disabled = false;
+            btn.textContent = '🖼 找不到圖片，點擊再試';
+          }
+        } catch {
+          btn.disabled = false;
+          btn.textContent = '🖼 重試失敗，點擊再試';
+        }
+      });
+      holder.appendChild(btn);
+    };
+
+    const renderImg = (src) => {
+      clearChildren(holder);
+      const img = document.createElement('img');
+      img.className = 'msg-media-img';
+      img.src = src;
+      img.alt = seg.file_name || 'image';
+      img.loading = 'lazy';
+      img.addEventListener('click', () => {
+        el.lightboxImg.src = src;
+        el.lightboxModal.classList.remove('hidden');
+      });
+      img.addEventListener('error', renderRetry);
+      holder.appendChild(img);
+    };
+
+    if (url) {
+      renderImg(url);
+    } else if (seg.file_id) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'msg-media-btn';
+      btn.textContent = '🖼 點擊載入圖片';
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        btn.textContent = '載入中...';
+        const fresh = await resolveSegmentMedia(msg, seg, false);
+        if (fresh) {
+          seg.url = fresh;
+          renderImg(fresh);
+        } else {
+          renderRetry();
+        }
+      });
+      holder.appendChild(btn);
+    } else {
+      renderRetry();
+    }
+
+    return holder;
+  }
+
+  function buildOnDemandMediaSegment(msg, seg, tagName, label) {
+    const holder = document.createElement('div');
+    const url = client.resolveMediaUrl(seg.url);
+
+    const renderPlayer = (src) => {
+      clearChildren(holder);
+      const media = document.createElement(tagName);
+      media.className = tagName === 'video' ? 'msg-video' : 'msg-audio';
+      media.controls = true;
+      media.preload = 'none';
+      media.src = src;
+      holder.appendChild(media);
+    };
+
+    if (url) {
+      renderPlayer(url);
+      return holder;
+    }
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'msg-media-btn';
+    btn.textContent = (tagName === 'video' ? '🎬 ' : '🔊 ') + label;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = '準備中（轉碼/下載可能需要數秒）...';
+      try {
+        const fresh = await resolveSegmentMedia(msg, seg, false);
+        if (fresh) {
+          seg.url = fresh;
+          renderPlayer(fresh);
+        } else {
+          btn.disabled = false;
+          btn.textContent = '載入失敗，點擊重試';
+        }
+      } catch {
+        btn.disabled = false;
+        btn.textContent = '載入失敗，點擊重試';
+      }
+    });
+    holder.appendChild(btn);
+    return holder;
+  }
+
+  async function resolveSegmentMedia(msg, seg, isFile) {
+    const plat = msg.platform || state.activeChatPlatform || window.AnnaHubClient.extractPlatformCode(msg.chat_id);
+    // 1. Try messages.get first (re-fetches from Telegram/source if cache was evicted or server restarted)
+    if (msg.chat_id && msg.message_id) {
+      try {
+        const freshMsg = await client.call('messages.get', plat, {
+          chat_id: msg.chat_id,
+          message_id: msg.message_id
+        });
+        if (freshMsg && Array.isArray(freshMsg.segments)) {
+          const match = freshMsg.segments.find((s) =>
+            s && s.type === seg.type && ((seg.file_id && s.file_id === seg.file_id) || s.url)
+          );
+          if (match && match.url) {
+            return client.resolveMediaUrl(match.url);
+          }
+        }
+      } catch {
+        // fallback to media.resolve / file.resolve
+      }
+    }
+
+    // 2. Fallback to media.resolve / file.resolve
+    if (seg.file_id) {
+      const action = isFile ? 'file.resolve' : 'media.resolve';
+      const params = isFile
+        ? { chat_id: msg.chat_id, file_id: seg.file_id }
+        : { resource_id: seg.file_id };
+      const res = await client.call(action, plat, params, 60000);
+      if (res && res.url) {
+        return client.resolveMediaUrl(res.url);
+      }
+    }
+    return '';
+  }
+
+  function setReplyTarget(msg) {
+    state.replyTarget = msg;
+    const preview = buildPreview(msg.segments).slice(0, 40);
+    el.replyBarText.textContent = '回覆 ' + (msg.sender_name || msg.sender_id || '') + ': ' + preview;
+    el.replyBar.classList.remove('hidden');
+    el.composerInput.focus();
+  }
+
+  function clearReplyTarget() {
+    state.replyTarget = null;
+    el.replyBar.classList.add('hidden');
+    el.replyBarText.textContent = '';
+  }
+
+  async function sendSegments(segments) {
+    if (!state.activeChatId || !Array.isArray(segments) || segments.length === 0) return;
+    const chatId = state.activeChatId;
+    const plat = state.activeChatPlatform;
+    const replyTo = state.replyTarget ? state.replyTarget.message_id : null;
+    clearReplyTarget();
+
+    const sent = await client.call('messages.send', plat, {
+      chat_id: chatId,
+      segments,
+      reply_to_message_id: replyTo || undefined,
+      client_msg_id: 'web_' + Date.now() + '_' + Math.random().toString(16).slice(2, 8)
+    });
+
+    if (sent && sent.message_id) {
+      mergeMessages(chatId, [sent]);
+      updateChatFromMessage(sent, false);
+      if (state.activeChatId === chatId) renderMessages(true);
+      renderSidebar();
+    }
+  }
+
+  function updateChatFromMessage(msg, shouldNotify) {
+    const chatId = msg.chat_id;
+    if (!chatId) return;
+    const plat = (msg.platform || window.AnnaHubClient.extractPlatformCode(chatId)).toLowerCase();
+    let chat = state.chats.get(chatId);
+    if (!chat) {
+      chat = {
+        platform: plat,
+        chat_id: chatId,
+        chat_type: window.AnnaHubClient.isGroupLike('', chatId) ? 'group' : 'private',
+        title: msg.sender_name || chatId,
+        avatar_url: '',
+        last_message_preview: '',
+        last_message_time: 0,
+        unread_count: 0,
+        is_pinned: false,
+        is_muted: window.AnnaHubClient.isGroupLike('', chatId) && state.prefs.muteGroups
+      };
+      state.chats.set(chatId, chat);
+    }
+
+    if ((msg.timestamp || 0) >= (chat.last_message_time || 0)) {
+      chat.last_message_time = msg.timestamp || Date.now();
+      chat.last_message_preview = buildPreview(msg.segments);
+      chat.last_message_id = msg.message_id;
+    }
+
+    const isActive = state.activeChatId === chatId && !document.hidden;
+    if (!msg.is_outgoing && !isActive) {
+      chat.unread_count = (chat.unread_count || 0) + 1;
+    }
+
+    if (shouldNotify && !msg.is_outgoing && !isActive && state.prefs.notifications) {
+      const isGroup = window.AnnaHubClient.isGroupLike(chat.chat_type, chat.chat_id);
+      const muted = !!chat.is_muted || (isGroup && state.prefs.muteGroups);
+      if (!muted && 'Notification' in window && Notification.permission === 'granted') {
+        try {
+          new Notification(chat.title || chatId, {
+            body: (msg.sender_name ? msg.sender_name + ': ' : '') + buildPreview(msg.segments),
+            icon: '/web/icon.svg'
+          });
+        } catch {
+          // ignore notification errors on restricted environments
+        }
+      }
+    }
+  }
+
+  function handleHubEvent(evt) {
+    const name = evt.event;
+    const data = evt.data;
+    if (!data) return;
+
+    if (name === 'message.created' && data.chat_id) {
+      mergeMessages(data.chat_id, [data]);
+      updateChatFromMessage(data, true);
+      if (state.activeChatId === data.chat_id) {
+        const atBottom = (el.messagesScroll.scrollHeight - el.messagesScroll.scrollTop - el.messagesScroll.clientHeight) < 80;
+        renderMessages(atBottom || !!data.is_outgoing);
+      }
+      renderSidebar();
+      return;
+    }
+
+    if (name === 'message.updated' && data.chat_id && data.message_id) {
+      mergeMessages(data.chat_id, [data]);
+      if (state.activeChatId === data.chat_id) renderMessages(false);
+      return;
+    }
+
+    if (name === 'message.recalled' && data.chat_id && data.message_id) {
+      const list = state.messages.get(data.chat_id) || [];
+      for (const m of list) {
+        if (m.message_id === data.message_id) m.is_recalled = true;
+      }
+      if (state.activeChatId === data.chat_id) renderMessages(false);
+      return;
+    }
+
+    if (name === 'chat.updated' && data.chat_id) {
+      const existing = state.chats.get(data.chat_id) || {};
+      const merged = Object.assign({}, existing, data);
+      if (!data.avatar_url && existing.avatar_url) merged.avatar_url = existing.avatar_url;
+      state.chats.set(data.chat_id, merged);
+      renderSidebar();
+      if (state.activeChatId === data.chat_id) updateChatHeader();
+      return;
+    }
+
+    if (name === 'platforms.updated' || name === 'platform.status') {
+      client.call('platforms.list', null, {}).then((platforms) => {
+        if (Array.isArray(platforms)) {
+          state.platforms = platforms;
+          updateSelfHeader();
+          renderFilterChips();
+        }
+      }).catch(() => {});
+    }
+  }
+
+  function closePopover() {
+    state.popoverMode = null;
+    el.popoverPanel.classList.add('hidden');
+    clearChildren(el.popoverPanel);
+  }
+
+  async function openEmojiPopover(mode) {
+    if (state.popoverMode === mode && !el.popoverPanel.classList.contains('hidden')) {
+      closePopover();
+      return;
+    }
+    state.popoverMode = mode;
+    clearChildren(el.popoverPanel);
+    el.popoverPanel.classList.remove('hidden');
+
+    const tabs = document.createElement('div');
+    tabs.className = 'popover-tabs';
+    const eTab = document.createElement('button');
+    eTab.type = 'button';
+    eTab.className = 'chip' + (mode === 'emoji' ? ' active' : '');
+    eTab.textContent = 'Emoji';
+    eTab.addEventListener('click', () => {
+      state.popoverMode = null;
+      openEmojiPopover('emoji');
+    });
+    const sTab = document.createElement('button');
+    sTab.type = 'button';
+    sTab.className = 'chip' + (mode === 'sticker' ? ' active' : '');
+    sTab.textContent = 'Stickers';
+    sTab.addEventListener('click', () => {
+      state.popoverMode = null;
+      openEmojiPopover('sticker');
+    });
+    tabs.appendChild(eTab);
+    tabs.appendChild(sTab);
+    el.popoverPanel.appendChild(tabs);
+
+    if (mode === 'emoji') {
+      const grid = document.createElement('div');
+      grid.className = 'emoji-grid';
+      for (const em of COMMON_EMOJIS) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'emoji-item';
+        b.textContent = em;
+        b.addEventListener('click', () => {
+          el.composerInput.value += em;
+          el.composerInput.focus();
+        });
+        grid.appendChild(b);
+      }
+      el.popoverPanel.appendChild(grid);
+      return;
+    }
+
+    const grid = document.createElement('div');
+    grid.className = 'sticker-grid';
+    el.popoverPanel.appendChild(grid);
+
+    if (!state.stickersLoaded) {
+      const loading = document.createElement('div');
+      loading.textContent = '載入收藏表情中...';
+      loading.style.fontSize = '12px';
+      grid.appendChild(loading);
+      try {
+        const list = await client.call('stickers.list', state.activeChatPlatform || 'qq', { count: 48 });
+        state.stickers = Array.isArray(list) ? list : [];
+        state.stickersLoaded = true;
+      } catch {
+        state.stickers = [];
+      }
+      clearChildren(grid);
+    }
+
+    if (state.stickers.length === 0) {
+      const empty = document.createElement('div');
+      empty.textContent = '沒有可用的收藏表情';
+      empty.style.fontSize = '12px';
+      grid.appendChild(empty);
+      return;
+    }
+
+    for (const rawUrl of state.stickers) {
+      const resolved = client.resolveMediaUrl(rawUrl);
+      if (!resolved) continue;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'sticker-item';
+      const img = document.createElement('img');
+      img.src = resolved;
+      img.loading = 'lazy';
+      img.alt = 'sticker';
+      b.appendChild(img);
+      b.addEventListener('click', async () => {
+        closePopover();
+        try {
+          await sendSegments([{ type: 'image', url: rawUrl }]);
+        } catch (err) {
+          showToast('傳送貼圖失敗：' + err.message);
+        }
+      });
+      grid.appendChild(b);
+    }
+  }
+
+  async function toggleVoiceRecording() {
+    if (state.recorder && state.recorder.state === 'recording') {
+      state.recorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('目前瀏覽器不支援語音錄製（請確認使用 HTTPS 或現代瀏覽器）');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const chunks = [];
+      const recorder = new MediaRecorder(stream);
+      state.recordStream = stream;
+      state.recorder = recorder;
+      state.recordChunks = chunks;
+      el.voiceBtn.classList.add('recording');
+      showToast('錄音中，再次點擊停止並發送', 2000);
+
+      recorder.addEventListener('dataavailable', (e) => {
+        if (e.data && e.data.size > 0) chunks.push(e.data);
+      });
+
+      recorder.addEventListener('stop', async () => {
+        el.voiceBtn.classList.remove('recording');
+        if (state.recordStream) {
+          state.recordStream.getTracks().forEach((t) => t.stop());
+          state.recordStream = null;
+        }
+        state.recorder = null;
+
+        const mime = recorder.mimeType || 'audio/webm';
+        const blob = new Blob(chunks, { type: mime });
+        if (blob.size < 256) {
+          showToast('錄音太短，已取消');
+          return;
+        }
+
+        const ext = mime.includes('mp4') ? '.m4a' : (mime.includes('ogg') ? '.ogg' : '.webm');
+        try {
+          showToast('上傳語音中...');
+          const uploaded = await client.uploadMedia(blob, 'voice_' + Date.now() + ext, mime);
+          await sendSegments([{ type: 'audio', url: uploaded.url, file_name: 'voice' + ext, mime_type: mime }]);
+        } catch (err) {
+          showToast('語音傳送失敗：' + err.message);
+        }
+      });
+
+      recorder.start();
+    } catch (err) {
+      el.voiceBtn.classList.remove('recording');
+      showToast('無法存取麥克風：' + (err && err.message ? err.message : '權限被拒絕'));
+    }
+  }
+
+  // Event Bindings
+  el.loginForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    performLogin(el.loginServerUrl.value, el.loginToken.value, false);
+  });
+
+  el.syncBtn.addEventListener('click', () => {
+    syncAll().then(() => showToast('同步完成')).catch(() => {});
+  });
+
+  el.logoutBtn.addEventListener('click', () => {
+    client.disconnect();
+    client.clearConfig();
+    state.chats.clear();
+    state.messages.clear();
+    state.activeChatId = null;
+    el.appShell.classList.add('hidden');
+    el.loginOverlay.classList.remove('hidden');
+    el.workspace.classList.remove('chat-open');
+    el.appShell.classList.remove('chat-open');
+  });
+
+  el.mobileBackBtn.addEventListener('click', () => {
+    el.workspace.classList.remove('chat-open');
+    el.appShell.classList.remove('chat-open');
+  });
+
+  for (const tab of el.navTabs) {
+    tab.addEventListener('click', () => {
+      for (const t of el.navTabs) t.classList.toggle('active', t === tab);
+      state.activeTab = tab.dataset.tab || 'chats';
+      renderSidebar();
+    });
+  }
+
+  el.searchInput.addEventListener('input', () => {
+    state.searchQuery = el.searchInput.value || '';
+    renderSidebar();
+  });
+
+  el.olderBtn.addEventListener('click', () => {
+    loadHistoryPage(state.openGen, true);
+  });
+
+  el.muteChatBtn.addEventListener('click', async () => {
+    const chat = state.chats.get(state.activeChatId);
+    if (!chat) return;
+    const next = !chat.is_muted;
+    chat.is_muted = next;
+    updateChatHeader();
+    renderSidebar();
+    await client.call('chats.mute', chat.platform || state.activeChatPlatform, {
+      chat_id: chat.chat_id,
+      is_muted: next
+    }).catch(() => {});
+  });
+
+  el.pinChatBtn.addEventListener('click', async () => {
+    const chat = state.chats.get(state.activeChatId);
+    if (!chat) return;
+    const next = !chat.is_pinned;
+    chat.is_pinned = next;
+    updateChatHeader();
+    renderSidebar();
+    await client.call('chats.pin', chat.platform || state.activeChatPlatform, {
+      chat_id: chat.chat_id,
+      is_pinned: next
+    }).catch(() => {});
+  });
+
+  el.replyCancelBtn.addEventListener('click', clearReplyTarget);
+  el.emojiBtn.addEventListener('click', () => openEmojiPopover('emoji'));
+  el.attachBtn.addEventListener('click', () => el.fileInput.click());
+  el.voiceBtn.addEventListener('click', toggleVoiceRecording);
+
+  el.fileInput.addEventListener('change', async () => {
+    const file = el.fileInput.files && el.fileInput.files[0];
+    el.fileInput.value = '';
+    if (!file || !state.activeChatId) return;
+    try {
+      showToast('上傳檔案中...');
+      const uploaded = await client.uploadMedia(file, file.name, file.type || 'application/octet-stream');
+      let segType = 'file';
+      if ((file.type || '').startsWith('image/')) segType = 'image';
+      else if ((file.type || '').startsWith('video/')) segType = 'video';
+      else if ((file.type || '').startsWith('audio/')) segType = 'audio';
+      await sendSegments([{
+        type: segType,
+        url: uploaded.url,
+        file_name: file.name,
+        mime_type: file.type || 'application/octet-stream'
+      }]);
+    } catch (err) {
+      showToast('上傳失敗：' + err.message);
+    }
+  });
+
+  el.composer.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const text = (el.composerInput.value || '').trim();
+    if (!text) return;
+    el.composerInput.value = '';
+    el.sendBtn.disabled = true;
+    try {
+      await sendSegments([{ type: 'text', text }]);
+    } catch (err) {
+      showToast('發送失敗：' + err.message);
+      el.composerInput.value = text;
+    } finally {
+      el.sendBtn.disabled = false;
+      el.composerInput.focus();
+    }
+  });
+
+  el.settingsBtn.addEventListener('click', () => {
+    el.settingMuteGroups.checked = state.prefs.muteGroups;
+    el.settingNotifications.checked = state.prefs.notifications;
+    el.settingServerDisplay.textContent = client.origin || window.location.origin;
+    el.settingsModal.classList.remove('hidden');
+  });
+
+  el.settingsCloseBtn.addEventListener('click', () => el.settingsModal.classList.add('hidden'));
+  el.settingsModal.addEventListener('click', (e) => {
+    if (e.target === el.settingsModal) el.settingsModal.classList.add('hidden');
+  });
+
+  el.settingMuteGroups.addEventListener('change', () => {
+    state.prefs.muteGroups = el.settingMuteGroups.checked;
+    savePrefs();
+  });
+
+  el.settingNotifications.addEventListener('change', () => {
+    state.prefs.notifications = el.settingNotifications.checked;
+    savePrefs();
+  });
+
+  el.settingRequestNotif.addEventListener('click', async () => {
+    if (!('Notification' in window)) {
+      showToast('此瀏覽器不支援桌面通知');
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    showToast('通知權限：' + perm);
+  });
+
+  el.lightboxCloseBtn.addEventListener('click', () => el.lightboxModal.classList.add('hidden'));
+  el.lightboxModal.addEventListener('click', (e) => {
+    if (e.target === el.lightboxModal) el.lightboxModal.classList.add('hidden');
+  });
+
+  // Boot
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.register('/web/sw.js', { scope: '/web/' }).catch(() => {});
+  }
+
+  const stored = client.getStoredConfig();
+  el.loginServerUrl.value = stored.serverUrl;
+  el.loginToken.value = stored.token;
+  if (stored.token || stored.serverUrl) {
+    performLogin(stored.serverUrl, stored.token, true);
+  }
+})();

@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#6B5B95">
+  <meta name="referrer" content="no-referrer">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="AnnaNext">
+  <title>AnnaNext Web</title>
+  <link rel="manifest" href="/web/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/web/icon.svg">
+  <link rel="apple-touch-icon" href="/web/icon.svg">
+  <link rel="stylesheet" href="/web/styles.css">
+</head>
+<body>
+  <!-- Login Overlay -->
+  <div id="login-overlay" class="login-overlay">
+    <form id="login-form" class="login-card" autocomplete="off">
+      <div class="login-brand">
+        <img src="/web/icon.svg" alt="AnnaNext" class="login-logo">
+        <div>
+          <h1>AnnaNext Web</h1>
+          <p class="login-sub">統一收發 QQ / Telegram / WhatsApp / Teams</p>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="login-server-url">AnnaHub 位址（留空使用目前同源位址）</label>
+        <input id="login-server-url" type="url" placeholder="例如 https://hub.example.com:5100">
+      </div>
+
+      <div class="form-group">
+        <label for="login-token">存取權杖（ANNAHUB_CLIENT_TOKEN）</label>
+        <input id="login-token" type="password" placeholder="輸入客戶端權杖" autocomplete="current-password">
+      </div>
+
+      <div id="login-error" class="login-error hidden" role="alert"></div>
+
+      <button id="login-submit" type="submit" class="btn-primary">連線登入</button>
+    </form>
+  </div>
+
+  <!-- Main App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="mobile-back-btn" type="button" class="topbar-icon-btn mobile-back-btn" aria-label="返回列表" title="返回列表">←</button>
+        <div class="topbar-profile">
+          <div id="self-avatar" class="topbar-avatar">A</div>
+          <div class="topbar-titles">
+            <div id="self-name" class="topbar-name">AnnaNext</div>
+            <div class="topbar-status">
+              <span id="status-dot" class="status-dot"></span>
+              <span id="status-text">連線中...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <button id="sync-btn" type="button" class="topbar-btn">Sync</button>
+        <button id="settings-btn" type="button" class="topbar-icon-btn" aria-label="設定" title="設定">⚙</button>
+        <button id="logout-btn" type="button" class="topbar-btn">Logout</button>
+      </div>
+    </header>
+
+    <main id="workspace" class="workspace">
+      <!-- Left Sidebar -->
+      <aside class="sidebar">
+        <nav class="nav-tabs" role="tablist">
+          <button type="button" class="nav-tab active" data-tab="chats" role="tab">Chats</button>
+          <button type="button" class="nav-tab" data-tab="friends" role="tab">Friends</button>
+          <button type="button" class="nav-tab" data-tab="groups" role="tab">Groups</button>
+        </nav>
+
+        <div class="sidebar-controls">
+          <input id="search-input" type="search" class="search-box" placeholder="Search chats...">
+          <div id="filter-chips" class="filter-chips"></div>
+        </div>
+
+        <div id="sidebar-list" class="list-scroll"></div>
+      </aside>
+
+      <!-- Right Chat Pane -->
+      <section class="chat-pane">
+        <div id="chat-header" class="chat-header hidden">
+          <div class="chat-header-info">
+            <div id="chat-header-title" class="chat-header-title"></div>
+            <div id="chat-header-sub" class="chat-header-sub"></div>
+          </div>
+          <div class="chat-header-actions">
+            <button id="mute-chat-btn" type="button" class="header-action-btn" title="靜音/取消靜音">🔔</button>
+            <button id="pin-chat-btn" type="button" class="header-action-btn" title="置頂/取消置頂">📌</button>
+            <button id="older-btn" type="button" class="older-btn hidden">Older</button>
+          </div>
+        </div>
+
+        <div id="empty-state" class="empty-state">
+          <div class="empty-state-title">選擇一個對話開始聊天</div>
+          <div class="empty-state-sub">支援 QQ、Telegram、WhatsApp 與 Teams 即時收發</div>
+        </div>
+
+        <div id="messages-scroll" class="messages-scroll hidden"></div>
+
+        <div id="reply-bar" class="reply-bar hidden">
+          <span id="reply-bar-text" class="reply-bar-text"></span>
+          <button id="reply-cancel-btn" type="button" class="reply-cancel-btn" aria-label="取消回覆">×</button>
+        </div>
+
+        <div id="popover-panel" class="popover-panel hidden"></div>
+
+        <form id="composer" class="composer hidden" autocomplete="off">
+          <button id="emoji-btn" type="button" class="composer-btn" title="表情 / 貼圖" aria-label="表情與貼圖">☺</button>
+          <button id="attach-btn" type="button" class="composer-btn" title="傳送圖片或檔案" aria-label="傳送圖片或檔案">+</button>
+          <button id="voice-btn" type="button" class="composer-btn" title="錄製語音" aria-label="錄製語音">🎙</button>
+          <input id="file-input" type="file" accept="image/*,video/*,audio/*,*/*" class="hidden">
+          <input id="composer-input" type="text" class="composer-input" placeholder="Type a message...">
+          <button id="send-btn" type="submit" class="send-btn">Send</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settings-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>設定</h2>
+        <button id="settings-close-btn" type="button" class="modal-close-btn" aria-label="關閉">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="setting-row">
+          <span>預設靜音所有群組與頻道</span>
+          <input id="setting-mute-groups" type="checkbox">
+        </label>
+        <label class="setting-row">
+          <span>啟用瀏覽器桌面通知</span>
+          <input id="setting-notifications" type="checkbox">
+        </label>
+        <div class="setting-row setting-info">
+          <span>目前位址</span>
+          <code id="setting-server-display"></code>
+        </div>
+        <div class="setting-row setting-info">
+          <span>通知權限</span>
+          <button id="setting-request-notif" type="button" class="btn-secondary">請求權限</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox Modal -->
+  <div id="lightbox-modal" class="modal-backdrop hidden">
+    <button id="lightbox-close-btn" type="button" class="lightbox-close" aria-label="關閉預覽">×</button>
+    <img id="lightbox-img" class="lightbox-img" alt="圖片預覽">
+  </div>
+
+  <!-- Toast Banner -->
+  <div id="toast-banner" class="toast-banner hidden"></div>
+
+  <script src="/web/hub-client.js"></script>
+  <script src="/web/app.js"></script>
+</body>
+</html>

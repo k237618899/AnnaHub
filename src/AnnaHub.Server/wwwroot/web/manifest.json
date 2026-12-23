@@ -1,0 +1,19 @@
+{
+  "name": "AnnaNext Web",
+  "short_name": "AnnaNext",
+  "description": "Lightweight unified chat client for AnnaHub (QQ, Telegram, WhatsApp, Teams).",
+  "start_url": "/web/",
+  "scope": "/web/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#6B5B95",
+  "theme_color": "#6B5B95",
+  "icons": [
+    {
+      "src": "/web/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

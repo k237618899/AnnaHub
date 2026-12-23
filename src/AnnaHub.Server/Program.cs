@@ -85,5 +85,6 @@ app.Map("/internal/adapter", (HttpContext ctx, SidecarAdapterHost host, IConfigu
 app.MapMediaEndpoints();
 app.MapAdminEndpoints();
 app.MapFallbackToFile("/setup/{*path}", "setup/index.html");
+app.MapFallbackToFile("/web/{*path}", "web/index.html");
 
 app.Run();
