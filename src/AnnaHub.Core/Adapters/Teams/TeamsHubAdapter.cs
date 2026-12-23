@@ -610,7 +610,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     }
                 }
 
-                await SyncAvatarsFromBridgeAsync(ct).ConfigureAwait(false);
+                bool anyAvatarUpdated = await SyncAvatarsFromBridgeAsync(ct).ConfigureAwait(false);
                 var modtimes = await ListBridgeModtimesAsync("msgs", ct).ConfigureAwait(false);
                 var contacts = new List<HubContactDto>();
                 var groups = new List<HubGroupDto>();
@@ -797,7 +797,7 @@ namespace AnnaHub.Core.Adapters.Teams
                         }
                     }
 
-                    if (latestMsg != null && (!_initialized || chatNewMsgs > 0))
+                    if (latestMsg != null && (!_initialized || chatNewMsgs > 0 || anyAvatarUpdated))
                     {
                         string preview = latestMsg.Segments.FirstOrDefault()?.Text ?? string.Empty;
                         if (!isOneOnOne && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(latestMsg.SenderName))
@@ -805,7 +805,8 @@ namespace AnnaHub.Core.Adapters.Teams
                             preview = $"{latestMsg.SenderName}: {preview}";
                         }
 
-                        string chatAvatarUrl = isOneOnOne ? GetTeamsAvatarUrl(previewUser?["id"]?.ToString()) : string.Empty;
+                        string peerAad = isOneOnOne ? ExtractPeerAadId(nativeChatId, previewUser?["id"]?.ToString()) : string.Empty;
+                        string chatAvatarUrl = isOneOnOne ? GetTeamsAvatarUrl(peerAad) : string.Empty;
                         var chatDto = new HubChatDto
                         {
                             Platform = Platform,
@@ -832,12 +833,13 @@ namespace AnnaHub.Core.Adapters.Teams
 
                     if (isOneOnOne)
                     {
+                        string peerAad = ExtractPeerAadId(nativeChatId, previewUser?["id"]?.ToString());
                         contacts.Add(new HubContactDto
                         {
                             Platform = Platform,
                             UserId = chatId,
                             DisplayName = title,
-                            AvatarUrl = GetTeamsAvatarUrl(previewUser?["id"]?.ToString()),
+                            AvatarUrl = GetTeamsAvatarUrl(peerAad),
                             CategoryName = "MS-Teams",
                             CategoryOrder = 999
                         });
@@ -879,11 +881,36 @@ namespace AnnaHub.Core.Adapters.Teams
             return _avatarUrls.TryGetValue(clean, out var url) ? url : string.Empty;
         }
 
-        private async Task SyncAvatarsFromBridgeAsync(CancellationToken ct)
+        private string ExtractPeerAadId(string nativeChatId, string? fallbackId)
         {
-            if (_mediaStore is not MediaProxyService proxy) return;
+            // One-on-one chat IDs look like: 19:{guidA}_{guidB}@unq.gbl.spaces
+            if (!string.IsNullOrWhiteSpace(nativeChatId))
+            {
+                string trimmed = nativeChatId;
+                if (trimmed.StartsWith("19:", StringComparison.OrdinalIgnoreCase)) trimmed = trimmed.Substring(3);
+                int atIdx = trimmed.IndexOf('@');
+                if (atIdx > 0) trimmed = trimmed.Substring(0, atIdx);
+                var parts = trimmed.Split('_', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                if (parts.Length == 2)
+                {
+                    string selfAad = string.IsNullOrEmpty(SelfId) ? string.Empty : StripPrefix(SelfId).Trim();
+                    if (!string.IsNullOrEmpty(selfAad))
+                    {
+                        if (string.Equals(parts[0], selfAad, StringComparison.OrdinalIgnoreCase)) return parts[1];
+                        if (string.Equals(parts[1], selfAad, StringComparison.OrdinalIgnoreCase)) return parts[0];
+                    }
+                    return parts[0];
+                }
+            }
+            return fallbackId ?? string.Empty;
+        }
+
+        private async Task<bool> SyncAvatarsFromBridgeAsync(CancellationToken ct)
+        {
+            if (_mediaStore is not MediaProxyService proxy) return false;
             var modtimes = await ListBridgeModtimesAsync("avatars", ct).ConfigureAwait(false);
-            if (modtimes.Count == 0) return;
+            if (modtimes.Count == 0) return false;
+            bool updated = false;
 
             foreach (var kv in modtimes)
             {
@@ -961,6 +988,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     {
                         _avatarUrls[aadId] = url;
                         if (!string.IsNullOrEmpty(remoteMod)) _avatarModtimes[fname] = remoteMod;
+                        updated = true;
                     }
                 }
                 catch
@@ -968,6 +996,7 @@ namespace AnnaHub.Core.Adapters.Teams
                     // Skip unreadable avatar files
                 }
             }
+            return updated;
         }
 
         private static JObject? ExtractUserObject(JObject? msg)
