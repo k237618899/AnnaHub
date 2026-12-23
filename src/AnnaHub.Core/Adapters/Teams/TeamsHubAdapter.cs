@@ -774,9 +774,14 @@ namespace AnnaHub.Core.Adapters.Teams
                         bool isNewImageUpgrade = hasImages && _seenMessageKeys.Add(seenKey + ":img");
                         if (isNewMsg || isNewImageUpgrade)
                         {
-                            var outcome = await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
-                            if (_initialized && outcome.Inserted)
+                            if (!_initialized)
                             {
+                                await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
+                            }
+                            else if (isNewMsg)
+                            {
+                                // Defer DB upsert to HubRouterService so outcome.Inserted stays true
+                                // for WebSocket broadcast and WebPush notifications.
                                 EventReceived?.Invoke(this, new HubAdapterEvent
                                 {
                                     Platform = Platform,
@@ -787,7 +792,7 @@ namespace AnnaHub.Core.Adapters.Teams
                                 newMsgCount++;
                                 chatNewMsgs++;
                             }
-                            else if (_initialized && isNewImageUpgrade && !outcome.Inserted)
+                            else if (isNewImageUpgrade)
                             {
                                 EventReceived?.Invoke(this, new HubAdapterEvent
                                 {
@@ -1251,9 +1256,10 @@ namespace AnnaHub.Core.Adapters.Teams
                             bool isNewImageUpgrade = imageSegments.Count > 0 && _seenMessageKeys.Add(seenKey + ":img");
                             if (isNewMsg || isNewImageUpgrade)
                             {
-                                var outcome = await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
-                                if (outcome.Inserted)
+                                if (isNewMsg)
                                 {
+                                    // Defer DB upsert to HubRouterService so outcome.Inserted stays true
+                                    // for WebSocket broadcast and WebPush notifications.
                                     EventReceived?.Invoke(this, new HubAdapterEvent
                                     {
                                         Platform = Platform,

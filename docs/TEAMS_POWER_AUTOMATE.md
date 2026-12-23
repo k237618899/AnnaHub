@@ -91,6 +91,39 @@
      - 內容：動作 1 的完整訊息 JSON（也可沿用 `hostedContents/{id}/$value` 附加圖片）。
 2. 可與原本 Flow 1（全量補漏，可調慢至每 5–15 分鐘）並行使用，互不衝突。
 
+### （選配）Flow 1C：事件驅動即時更新 `msgs/` 與 `chats.json`（搭配低頻 Flow 1）
+
+若希望沿用 `msgs/` 與 `chats.json` 結構、但不想讓 Flow 1 每分鐘空跑輪詢，可將 Flow 1 調慢至 **30 分鐘**（或保持關閉、僅於首次空白部署時手動執行一次補歷史），並另外建立一條 **`自动化的云端流`**：
+
+1. **觸發器**：`Microsoft Teams` → **`在添加新的聊天消息时（When a new chat message is added）`**
+2. **循环：`应用到每一个`（輸入 `triggerBody()?['value']`）**
+   - 點開 **`设置`** → 開啟 **`并发控制`** → 並行度設為 **`1`**（避免連發訊息同時覆寫同一個 OneDrive 檔案衝突）。
+   - 子動作 2a：**`Microsoft Teams` → `发送 Microsoft Graph HTTP 请求`**
+     - **URI**（表達式 `fx`）：
+       ```text
+       concat('https://graph.microsoft.com/v1.0/me/chats/', item()?['conversationId'], '/messages?$top=15')
+       ```
+     - **方法**：`GET`
+     - **Content-Type**：`application/json`
+   - 子動作 2b：**`OneDrive` → `创建文件`**
+     - **文件夹路径**：`/AnnaTeamsBridge/msgs`
+     - **文件名**（表達式 `fx`）：
+       ```text
+       concat(replace(replace(item()?['conversationId'], ':', '_'), '@', '_'), '.json')
+       ```
+     - **文件内容**：插入子動作 2a 的動態內容 **`body`**
+3. **在 `应用到每一个` 外面（正下方）新增 2 個動作刷新 `chats.json`**（確保新群／首次私聊立刻出現在 AnnaHub 左側列表，且每批訊息只刷 1 次）：
+   - 動作 3a：**`Microsoft Teams` → `发送 Microsoft Graph HTTP 请求 1`**
+     - **URI**：`https://graph.microsoft.com/v1.0/me/chats?$expand=lastMessagePreview&$top=15`
+     - **方法**：`GET`
+     - **Content-Type**：`application/json`
+   - 動作 3b：**`OneDrive` → `创建文件 1`**
+     - **文件夹路径**：`/AnnaTeamsBridge`
+     - **文件名**：`chats.json`
+     - **文件内容**：插入動作 3a（`发送 Microsoft Graph HTTP 请求 1`）的動態內容 **`body`**
+
+> **與 Flow 1 的搭配建議**：請**保留**原本的 Flow 1（勿刪除）。改為每 **30 分鐘** 執行一次（每天僅 48 次），用於冷啟動補齊歷史訊息及漏觸發兜底；若想徹底零空跑，也可保持 Flow 1 關閉，僅於第一次使用空白 OneDrive 部署時手動執行一次。
+
 ---
 
 ## 步驟二：建立 Flow 2（發送訊息回 Teams）

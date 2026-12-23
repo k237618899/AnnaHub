@@ -1759,25 +1759,75 @@
   el.attachBtn.addEventListener('click', () => el.fileInput.click());
   el.voiceBtn.addEventListener('click', toggleVoiceRecording);
 
-  el.fileInput.addEventListener('change', async () => {
-    const file = el.fileInput.files && el.fileInput.files[0];
-    el.fileInput.value = '';
+  async function uploadAndSendFile(file, overrideName) {
     if (!file || !state.activeChatId) return;
+    const mime = file.type || 'application/octet-stream';
+    const fileName = overrideName || file.name || ('file_' + Date.now());
     try {
       showToast('上傳檔案中...');
-      const uploaded = await client.uploadMedia(file, file.name, file.type || 'application/octet-stream');
+      const uploaded = await client.uploadMedia(file, fileName, mime);
       let segType = 'file';
-      if ((file.type || '').startsWith('image/')) segType = 'image';
-      else if ((file.type || '').startsWith('video/')) segType = 'video';
-      else if ((file.type || '').startsWith('audio/')) segType = 'audio';
+      if (mime.startsWith('image/')) segType = 'image';
+      else if (mime.startsWith('video/')) segType = 'video';
+      else if (mime.startsWith('audio/')) segType = 'audio';
       await sendSegments([{
         type: segType,
         url: uploaded.url,
-        file_name: file.name,
-        mime_type: file.type || 'application/octet-stream'
+        file_name: fileName,
+        mime_type: mime
       }]);
     } catch (err) {
       showToast('上傳失敗：' + err.message);
+    }
+  }
+
+  el.fileInput.addEventListener('change', async () => {
+    const file = el.fileInput.files && el.fileInput.files[0];
+    el.fileInput.value = '';
+    await uploadAndSendFile(file);
+  });
+
+  document.addEventListener('paste', async (e) => {
+    if (!state.activeChatId || !e.clipboardData) return;
+    if (!el.settingsModal.classList.contains('hidden')) return;
+    const imageFiles = [];
+    const seen = new Set();
+    const isImageFile = (f) => {
+      if (!f) return false;
+      const mime = (f.type || '').toLowerCase();
+      if (mime.startsWith('image/')) return true;
+      return /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.name || '');
+    };
+    const pushUnique = (f) => {
+      if (!isImageFile(f)) return;
+      const key = `${f.name || ''}|${f.size || 0}|${f.type || ''}|${f.lastModified || 0}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      imageFiles.push(f);
+    };
+    if (e.clipboardData.items) {
+      for (const item of e.clipboardData.items) {
+        if (item.kind === 'file') {
+          pushUnique(item.getAsFile());
+        }
+      }
+    }
+    if (e.clipboardData.files) {
+      for (const f of e.clipboardData.files) {
+        pushUnique(f);
+      }
+    }
+    if (imageFiles.length === 0) return;
+    e.preventDefault();
+    for (const f of imageFiles) {
+      const mime = (f.type || 'image/png').toLowerCase();
+      const ext = mime.includes('jpeg') || mime.includes('jpg') ? '.jpg'
+        : mime.includes('gif') ? '.gif'
+        : mime.includes('webp') ? '.webp'
+        : mime.includes('bmp') ? '.bmp'
+        : '.png';
+      const name = (f.name && f.name !== 'image.png') ? f.name : ('pasted_' + Date.now() + ext);
+      await uploadAndSendFile(f, name);
     }
   });
 
