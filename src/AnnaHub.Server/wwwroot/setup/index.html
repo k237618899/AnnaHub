@@ -475,6 +475,7 @@
             <div>
               <label class="field-label" for="teamsMode">Bridge Storage Mode</label>
               <select id="teamsMode" onchange="updateTeamsModeUi(); syncFormToJson();">
+                <option value="onedrive_docker">OneDrive Docker (Recommended)</option>
                 <option value="rclone">rclone Remote (OneDrive / Cloud)</option>
                 <option value="local">Local Directory</option>
               </select>
@@ -488,6 +489,17 @@
               <label class="field-label" for="teamsBridgeDir">Local Bridge Directory</label>
               <input id="teamsBridgeDir" type="text" placeholder="/opt/teams-bridge/data" oninput="syncFormToJson()" />
               <div class="field-hint">Folder containing chats.json, msgs/, and outbox/.</div>
+            </div>
+            <div id="teamsOneDriveAuthWrap" class="hidden" style="grid-column: 1 / -1; background: rgba(139, 92, 246, 0.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
+              <div class="row between" style="margin-bottom:8px;">
+                <strong style="font-size:0.86rem;">OneDrive Authorization</strong>
+                <button type="button" class="secondary sm" onclick="openOneDriveAuthUrl()">1. Open Microsoft Login</button>
+              </div>
+              <div class="row" style="flex-wrap:nowrap;">
+                <input id="teamsOneDriveCodeInput" type="text" placeholder="2. Paste redirect URL (https://login.microsoftonline.com/...?code=...) or code" style="flex:1;" />
+                <button type="button" class="sm" id="teamsOneDriveAuthSubmitBtn" onclick="submitOneDriveAuthCode()">Submit</button>
+              </div>
+              <div class="field-hint">Uses <code>/bridge/onedrive/AnnaTeamsBridge</code> automatically. Token is saved to the shared <code>onedrive_conf</code> volume.</div>
             </div>
             <div>
               <label class="field-label" for="teamsUseWebhookSend">Send Mode</label>
@@ -649,10 +661,48 @@
       }
     }
 
+    const ONEDRIVE_DOCKER_BRIDGE_DIR = '/bridge/onedrive/AnnaTeamsBridge';
+
     function updateTeamsModeUi() {
       const mode = document.getElementById('teamsMode').value;
       document.getElementById('teamsRemoteWrap').classList.toggle('hidden', mode !== 'rclone');
       document.getElementById('teamsDirWrap').classList.toggle('hidden', mode !== 'local');
+      document.getElementById('teamsOneDriveAuthWrap').classList.toggle('hidden', mode !== 'onedrive_docker');
+    }
+
+    async function openOneDriveAuthUrl() {
+      try {
+        const data = await api('/teams/onedrive-auth/url');
+        if (data.authorizeUrl) {
+          window.open(data.authorizeUrl, '_blank', 'noopener,noreferrer');
+          showToast(data.authorized ? 'Already authorized; opened login to re-authorize.' : 'Opened Microsoft login page.', 'ok');
+        }
+      } catch (e) {
+        showToast('Failed to get login URL: ' + e.message, 'err');
+      }
+    }
+
+    async function submitOneDriveAuthCode() {
+      const input = document.getElementById('teamsOneDriveCodeInput');
+      const btn = document.getElementById('teamsOneDriveAuthSubmitBtn');
+      const codeOrUrl = (input.value || '').trim();
+      if (!codeOrUrl) {
+        showToast('Paste the redirect URL or code first.', 'err');
+        return;
+      }
+      btn.disabled = true;
+      try {
+        const res = await api('/teams/onedrive-auth/complete', {
+          method: 'POST',
+          body: JSON.stringify({ codeOrUrl })
+        });
+        input.value = '';
+        showToast(res.message || 'OneDrive authorized!', 'ok');
+      } catch (e) {
+        showToast('Authorization failed: ' + e.message, 'err');
+      } finally {
+        btn.disabled = false;
+      }
     }
 
     function updateTeamsSendModeUi() {
@@ -688,7 +738,12 @@
         const mode = document.getElementById('teamsMode').value;
         const useWebhookSend = document.getElementById('teamsUseWebhookSend').checked;
         const sendWebhookUrl = document.getElementById('teamsSendWebhookUrl').value.trim();
-        const cfg = mode === 'rclone'
+        const cfg = mode === 'onedrive_docker'
+          ? {
+              useRclone: false,
+              bridgeDir: ONEDRIVE_DOCKER_BRIDGE_DIR
+            }
+          : mode === 'rclone'
           ? {
               useRclone: true,
               rcloneRemote: document.getElementById('teamsRcloneRemote').value.trim() || 'onedrive:AnnaTeamsBridge'
@@ -735,7 +790,8 @@
         document.getElementById('qqCursorMode').value = cfg.historyCursorMode || 'auto';
       } else if (platform === 'teams') {
         const useRclone = cfg.useRclone !== undefined ? !!cfg.useRclone : !!cfg.rcloneRemote || (cfg.bridgeDir || '').includes(':');
-        document.getElementById('teamsMode').value = useRclone ? 'rclone' : 'local';
+        const isOneDriveDocker = !useRclone && (cfg.bridgeDir || '').trim() === ONEDRIVE_DOCKER_BRIDGE_DIR;
+        document.getElementById('teamsMode').value = isOneDriveDocker ? 'onedrive_docker' : (useRclone ? 'rclone' : 'local');
         document.getElementById('teamsRcloneRemote').value = cfg.rcloneRemote || '';
         document.getElementById('teamsBridgeDir').value = cfg.bridgeDir || '';
         document.getElementById('teamsUseWebhookSend').checked = !!cfg.useWebhookSend;
