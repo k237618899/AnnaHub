@@ -79,6 +79,10 @@
     searchQuery: '',
     activeChatId: null,
     activeChatPlatform: null,
+    renderedChatId: null,
+    stickToBottom: true,
+    sidebarRaf: 0,
+    collapsedFriendGroups: new Set(),
     historyCursor: null,
     hasMoreHistory: false,
     isLoadingHistory: false,
@@ -439,8 +443,78 @@
     }
   }
 
+  function scheduleRenderSidebar() {
+    if (state.sidebarRaf) return;
+    state.sidebarRaf = requestAnimationFrame(() => {
+      state.sidebarRaf = 0;
+      renderSidebar();
+    });
+  }
+
+  function updateChatItemElement(btn, chat) {
+    const plat = (chat.platform || window.AnnaHubClient.extractPlatformCode(chat.chat_id)).toLowerCase();
+    const meta = window.AnnaHubClient.platformMeta(plat);
+    const isActive = state.activeChatId === chat.chat_id;
+    btn.classList.toggle('active', isActive);
+
+    const titleRow = btn.querySelector('.chat-title-row');
+    if (titleRow) {
+      let badge = titleRow.querySelector('.platform-badge');
+      const wantBadge = state.platformFilter === 'all' && !!plat;
+      if (wantBadge) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'platform-badge';
+          titleRow.insertBefore(badge, titleRow.firstChild);
+        }
+        if (badge.textContent !== meta.short) badge.textContent = meta.short;
+        if (badge.style.background !== meta.color) badge.style.background = meta.color;
+      } else if (badge) {
+        badge.remove();
+      }
+      const titleEl = titleRow.querySelector('.chat-title');
+      const titleText = chat.title || chat.chat_id;
+      if (titleEl && titleEl.textContent !== titleText) titleEl.textContent = titleText;
+    }
+
+    const preview = btn.querySelector('.chat-preview');
+    const previewText = chat.last_message_preview || '';
+    if (preview && preview.textContent !== previewText) preview.textContent = previewText;
+
+    const timeEl = btn.querySelector('.chat-time');
+    const timeText = formatTime(chat.last_message_time);
+    if (timeEl && timeEl.textContent !== timeText) timeEl.textContent = timeText;
+
+    const ind = btn.querySelector('.chat-indicators');
+    if (ind) {
+      let mute = ind.querySelector('.mute-icon');
+      if (chat.is_muted) {
+        if (!mute) {
+          mute = document.createElement('span');
+          mute.className = 'mute-icon';
+          mute.textContent = '🔇';
+          ind.insertBefore(mute, ind.firstChild);
+        }
+      } else if (mute) {
+        mute.remove();
+      }
+
+      let unread = ind.querySelector('.unread-pill');
+      if (chat.unread_count > 0) {
+        const unreadText = String(chat.unread_count > 999 ? '999+' : chat.unread_count);
+        if (!unread) {
+          unread = document.createElement('span');
+          unread.className = 'unread-pill';
+          ind.appendChild(unread);
+        }
+        if (unread.textContent !== unreadText) unread.textContent = unreadText;
+      } else if (unread) {
+        unread.remove();
+      }
+    }
+  }
+
   function renderSidebar() {
-    clearChildren(el.sidebarList);
     const query = state.searchQuery.trim().toLowerCase();
     const filter = state.platformFilter;
 
@@ -461,11 +535,44 @@
         return (b.last_message_time || 0) - (a.last_message_time || 0);
       });
 
+      // If previous view wasn't chats, clear once before keyed reconciliation.
+      if (el.sidebarList.dataset.mode !== 'chats') {
+        clearChildren(el.sidebarList);
+        el.sidebarList.dataset.mode = 'chats';
+      }
+
+      const existingById = new Map();
+      for (const node of Array.from(el.sidebarList.children)) {
+        const id = node.dataset && node.dataset.chatId;
+        if (id) existingById.set(id, node);
+        else node.remove();
+      }
+
+      const keepIds = new Set();
+      let cursor = el.sidebarList.firstElementChild;
       for (const chat of items) {
-        el.sidebarList.appendChild(buildChatItem(chat));
+        keepIds.add(chat.chat_id);
+        let btn = existingById.get(chat.chat_id);
+        if (btn) {
+          updateChatItemElement(btn, chat);
+        } else {
+          btn = buildChatItem(chat);
+        }
+        if (btn !== cursor) {
+          el.sidebarList.insertBefore(btn, cursor);
+        } else {
+          cursor = cursor.nextElementSibling;
+        }
+      }
+
+      for (const [id, node] of existingById.entries()) {
+        if (!keepIds.has(id)) node.remove();
       }
       return;
     }
+
+    el.sidebarList.dataset.mode = state.activeTab;
+    clearChildren(el.sidebarList);
 
     if (state.activeTab === 'friends') {
       const items = state.contacts.filter((u) => {
@@ -478,11 +585,55 @@
         return true;
       });
 
+      const groupMap = new Map();
       for (const u of items) {
-        const title = u.remark || u.display_name || u.user_id;
-        const btn = buildDirectoryItem(u.user_id, u.platform, title, u.avatar_url, u.category_name || '');
-        btn.addEventListener('click', () => openChat(u.user_id, u.platform, title, 'private', u.avatar_url));
-        el.sidebarList.appendChild(btn);
+        const cat = (u.category_name || '').trim() || '未分組';
+        if (!groupMap.has(cat)) groupMap.set(cat, []);
+        groupMap.get(cat).push(u);
+      }
+
+      const groupNames = Array.from(groupMap.keys()).sort((a, b) => {
+        if (a === '未分組' && b !== '未分組') return 1;
+        if (b === '未分組' && a !== '未分組') return -1;
+        return a.localeCompare(b);
+      });
+
+      for (const groupName of groupNames) {
+        const members = groupMap.get(groupName);
+        const isCollapsed = !query && state.collapsedFriendGroups.has(groupName);
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.className = 'friend-group-header';
+        const arrow = document.createElement('span');
+        arrow.className = 'friend-group-arrow';
+        arrow.textContent = isCollapsed ? '▸' : '▾';
+        const label = document.createElement('span');
+        label.textContent = groupName;
+        const count = document.createElement('span');
+        count.className = 'friend-group-count';
+        count.textContent = String(members.length);
+        header.appendChild(arrow);
+        header.appendChild(label);
+        header.appendChild(count);
+        header.addEventListener('click', () => {
+          if (state.collapsedFriendGroups.has(groupName)) {
+            state.collapsedFriendGroups.delete(groupName);
+          } else {
+            state.collapsedFriendGroups.add(groupName);
+          }
+          renderSidebar();
+        });
+        el.sidebarList.appendChild(header);
+
+        if (!isCollapsed) {
+          for (const u of members) {
+            const title = u.remark || u.display_name || u.user_id;
+            const btn = buildDirectoryItem(u.user_id, u.platform, title, u.avatar_url, '');
+            btn.addEventListener('click', () => openChat(u.user_id, u.platform, title, 'private', u.avatar_url));
+            el.sidebarList.appendChild(btn);
+          }
+        }
       }
       return;
     }
@@ -514,8 +665,13 @@
 
     const btn = document.createElement('button');
     btn.type = 'button';
+    btn.dataset.chatId = chat.chat_id;
     btn.className = 'chat-item' + (state.activeChatId === chat.chat_id ? ' active' : '');
-    btn.addEventListener('click', () => openChat(chat.chat_id, plat, chat.title, chat.chat_type, chat.avatar_url));
+    btn.addEventListener('click', () => {
+      const latest = state.chats.get(chat.chat_id) || chat;
+      const latestPlat = (latest.platform || plat).toLowerCase();
+      openChat(latest.chat_id, latestPlat, latest.title, latest.chat_type, latest.avatar_url);
+    });
 
     btn.appendChild(createAvatarElement(chat.avatar_url, chat.title || chat.chat_id, 'avatar'));
 
@@ -735,19 +891,54 @@
     state.messages.set(chatId, merged);
   }
 
+  function scrollToBottomNow() {
+    el.messagesScroll.scrollTop = el.messagesScroll.scrollHeight;
+  }
+
+  function isMessagesNearBottom() {
+    const gap = el.messagesScroll.scrollHeight - el.messagesScroll.scrollTop - el.messagesScroll.clientHeight;
+    return gap < 140;
+  }
+
   function renderMessages(scrollToBottom) {
+    state.renderedChatId = state.activeChatId;
     clearChildren(el.messagesScroll);
     const list = state.messages.get(state.activeChatId) || [];
     for (const msg of list) {
       el.messagesScroll.appendChild(buildMessageRow(msg));
     }
     if (scrollToBottom) {
-      el.messagesScroll.scrollTop = el.messagesScroll.scrollHeight;
+      state.stickToBottom = true;
+      scrollToBottomNow();
+      requestAnimationFrame(scrollToBottomNow);
+    }
+  }
+
+  function appendOrUpdateMessageRow(msg, forceScroll) {
+    if (state.renderedChatId !== state.activeChatId) {
+      renderMessages(forceScroll || state.stickToBottom);
+      return;
+    }
+    const id = msg && msg.message_id ? String(msg.message_id) : '';
+    const existing = id
+      ? Array.from(el.messagesScroll.children).find((n) => n.dataset && n.dataset.msgId === id)
+      : null;
+    const row = buildMessageRow(msg);
+    if (existing) {
+      existing.replaceWith(row);
+    } else {
+      el.messagesScroll.appendChild(row);
+    }
+    if (forceScroll || state.stickToBottom) {
+      state.stickToBottom = true;
+      scrollToBottomNow();
+      requestAnimationFrame(scrollToBottomNow);
     }
   }
 
   function buildMessageRow(msg) {
     const row = document.createElement('div');
+    if (msg && msg.message_id) row.dataset.msgId = String(msg.message_id);
     row.className = 'msg-row' + (msg.is_outgoing ? ' out' : '');
 
     const avatarSrc = msg.sender_avatar_url || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : '');
@@ -898,6 +1089,9 @@
       img.src = src;
       img.alt = seg.file_name || 'image';
       img.loading = 'lazy';
+      img.addEventListener('load', () => {
+        if (state.stickToBottom) scrollToBottomNow();
+      });
       img.addEventListener('click', () => {
         el.lightboxImg.src = src;
         el.lightboxModal.classList.remove('hidden');
@@ -1105,25 +1299,29 @@
       mergeMessages(data.chat_id, [data]);
       updateChatFromMessage(data, true);
       if (state.activeChatId === data.chat_id) {
-        const atBottom = (el.messagesScroll.scrollHeight - el.messagesScroll.scrollTop - el.messagesScroll.clientHeight) < 80;
-        renderMessages(atBottom || !!data.is_outgoing);
+        const shouldScroll = !!data.is_outgoing || state.stickToBottom || isMessagesNearBottom();
+        appendOrUpdateMessageRow(data, shouldScroll);
       }
-      renderSidebar();
+      scheduleRenderSidebar();
       return;
     }
 
     if (name === 'message.updated' && data.chat_id && data.message_id) {
       mergeMessages(data.chat_id, [data]);
-      if (state.activeChatId === data.chat_id) renderMessages(false);
+      if (state.activeChatId === data.chat_id) appendOrUpdateMessageRow(data, false);
       return;
     }
 
     if (name === 'message.recalled' && data.chat_id && data.message_id) {
       const list = state.messages.get(data.chat_id) || [];
+      let targetMsg = null;
       for (const m of list) {
-        if (m.message_id === data.message_id) m.is_recalled = true;
+        if (m.message_id === data.message_id) {
+          m.is_recalled = true;
+          targetMsg = m;
+        }
       }
-      if (state.activeChatId === data.chat_id) renderMessages(false);
+      if (state.activeChatId === data.chat_id && targetMsg) appendOrUpdateMessageRow(targetMsg, false);
       return;
     }
 
@@ -1136,7 +1334,7 @@
       if (existing.is_pinned && !data.is_pinned) merged.is_pinned = true;
       if (existing.is_muted && !data.is_muted) merged.is_muted = true;
       state.chats.set(data.chat_id, merged);
-      renderSidebar();
+      scheduleRenderSidebar();
       if (state.activeChatId === data.chat_id) updateChatHeader();
       return;
     }
@@ -1488,6 +1686,10 @@
   el.lightboxModal.addEventListener('click', (e) => {
     if (e.target === el.lightboxModal) el.lightboxModal.classList.add('hidden');
   });
+
+  el.messagesScroll.addEventListener('scroll', () => {
+    state.stickToBottom = isMessagesNearBottom();
+  }, { passive: true });
 
   // Sidebar resizable width
   const SIDEBAR_WIDTH_KEY = 'anna_web_sidebar_width';
