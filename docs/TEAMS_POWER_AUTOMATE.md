@@ -79,6 +79,18 @@
 
 > 若尚未設定 `avatars/` 同步，Web 版會自動使用依名稱雜湊產生的彩色圓形首字母頭像。
 
+### （選配）Flow 1B：事件驅動輕量 `inbox/` 快速收訊
+
+`TeamsHubAdapter` 已內建每 **8 秒** 輪詢輕量 `/AnnaTeamsBridge/inbox/` 資料夾（讀取完自動刪除，維持空資料夾幾乎零流量）：
+1. 建立一條 **`自动化的云端流`**：
+   - **觸發器**：`Microsoft Teams` → **`当向聊天或频道添加新消息时（When a new chat message is added）`**
+   - **動作 1**：`Microsoft Teams` → **`获取消息详细信息（Get message details）`**
+   - **動作 2**：`OneDrive` → **`创建文件`**
+     - 路徑：`/AnnaTeamsBridge/inbox`
+     - 檔名：`@{utcNow('yyyyMMddHHmmssfff')}_@{triggerBody()?['messageId']}.json`
+     - 內容：動作 1 的完整訊息 JSON（也可沿用 `hostedContents/{id}/$value` 附加圖片）。
+2. 可與原本 Flow 1（全量補漏，可調慢至每 5–15 分鐘）並行使用，互不衝突。
+
 ---
 
 ## 步驟二：建立 Flow 2（發送訊息回 Teams）
