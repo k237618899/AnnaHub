@@ -230,6 +230,29 @@ Invoke-RestMethod -Uri $url -Method Post -ContentType "application/json; charset
 
 ---
 
+## 步驟三（推薦替代方案）：使用 `driveone/onedrive` Docker 容器即時同步（免 `rclone`、免自建 App）
+
+若希望脫離 `rclone` 輪詢與 Windows 桌面端中繼，可直接啟用 `docker-compose.yml` 內建的 `onedrive` Profile（基於 [`abraunegg/onedrive`](https://github.com/abraunegg/onedrive) v2.5+，內建官方已註冊應用並支援個人版 OneDrive **WebSocket 即時變更通知**）：
+
+1. **首次互動授權**（僅需做一次，`refresh_token` 會保存在 `onedrive_conf` Volume 中）：
+   ```bash
+   docker compose --profile onedrive run --rm -it onedrive
+   ```
+   - 複製終端機印出的微軟登入網址到瀏覽器授權（個人版 OneDrive 帳號），授權後將瀏覽器跳轉的空白頁完整網址貼回終端機。
+   - 看到首次同步完成並進入監控狀態後，按 `Ctrl + C` 退出。
+2. **啟動背景服務**（同時帶起 `annahub` 與 `onedrive`，預設僅同步 `AnnaTeamsBridge` 單一資料夾，不會下載整個 OneDrive）：
+   ```bash
+   docker compose --profile onedrive up -d
+   ```
+   - 如需調整目標資料夾名稱，可在 `.env` 設定 `ONEDRIVE_BRIDGE_DIR=AnnaTeamsBridge`。
+3. **在 AnnaHub `/setup/` 切換為本地目錄模式**（零程式碼改動）：
+   - 進入 **`/setup/`** → **Teams** → **Edit**
+   - **`Bridge Storage Mode`**：選擇 **`Local Directory`**（`useRclone: false`）
+   - **`Local Bridge Directory`**：填入 **`/bridge/onedrive/AnnaTeamsBridge`**
+   - 搭配前文 **Flow 2B** 開啟 **`Send Mode: Webhook (Fast)`**，儲存並啟動即可。
+
+---
+
 ## 步驟三：在 AnnaHub 宿主機設定 `rclone` 與 `/setup`
 
 1. 安裝官方最新版 `rclone`（勿用 Ubuntu/Debian 內建過舊的 `apt` 版本，否則個人版 OneDrive 下載網域容易超時）：
