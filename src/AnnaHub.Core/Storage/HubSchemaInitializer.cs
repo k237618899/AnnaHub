@@ -108,6 +108,15 @@ namespace AnnaHub.Core.Storage
                 device_name TEXT NOT NULL DEFAULT '',
                 created_at_ms BIGINT NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS hub_push_subscriptions (
+                endpoint TEXT PRIMARY KEY,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                user_agent TEXT NOT NULL DEFAULT '',
+                created_at_ms BIGINT NOT NULL DEFAULT 0,
+                updated_at_ms BIGINT NOT NULL DEFAULT 0
+            );
             """;
 
         public static async Task InitializeAsync(NpgsqlDataSource dataSource, CancellationToken ct = default)

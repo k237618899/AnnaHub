@@ -4,6 +4,7 @@ using AnnaHub.Core.Hub;
 using AnnaHub.Core.Media;
 using AnnaHub.Core.Storage;
 using AnnaHub.Server.Endpoints;
+using AnnaHub.Server.Push;
 using AnnaHub.Server.Security;
 using Microsoft.Extensions.Configuration;
 
@@ -36,6 +37,10 @@ builder.Services.AddSingleton(_ => new MediaProxyService(
     mediaSecret,
     MediaProxyOptions.FromEnvironment()));
 builder.Services.AddSingleton<IHubMediaStore>(sp => sp.GetRequiredService<MediaProxyService>());
+builder.Services.AddSingleton(sp => new WebPushService(
+    sp.GetRequiredService<Npgsql.NpgsqlDataSource>(),
+    Path.Combine(builder.Environment.ContentRootPath, "media-cache"),
+    sp.GetRequiredService<ILogger<WebPushService>>()));
 
 var app = builder.Build();
 
@@ -45,6 +50,8 @@ if (!string.IsNullOrWhiteSpace(pgConn))
     await repo.InitializeAsync();
 
     var router = app.Services.GetRequiredService<HubRouterService>();
+    var pushService = app.Services.GetRequiredService<WebPushService>();
+    router.IncomingMessagePersisted += pushService.EnqueueIncomingMessagePush;
     var secretBox = app.Services.GetRequiredService<SecretBox>();
     var mediaProxy = app.Services.GetRequiredService<MediaProxyService>();
     var mediaStore = app.Services.GetRequiredService<IHubMediaStore>();
@@ -83,6 +90,7 @@ app.Map("/internal/adapter", (HttpContext ctx, SidecarAdapterHost host, IConfigu
     HubWebSocketMiddleware.HandleAdapterWebSocketAsync(ctx, host, cfg));
 
 app.MapMediaEndpoints();
+app.MapWebPushEndpoints();
 app.MapAdminEndpoints();
 app.MapFallbackToFile("/setup/{*path:nonfile}", "setup/index.html");
 app.MapFallbackToFile("/web/{*path:nonfile}", "web/index.html");

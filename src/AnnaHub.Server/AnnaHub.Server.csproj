@@ -13,6 +13,7 @@
 
   <ItemGroup>
     <PackageReference Include="Fido2.AspNet" Version="4.3.3" />
+    <PackageReference Include="WebPush" Version="1.0.12" />
   </ItemGroup>
 
 </Project>

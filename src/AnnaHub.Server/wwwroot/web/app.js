@@ -355,6 +355,24 @@
       renderFilterChips();
       renderSidebar();
       if (state.activeChatId) updateChatHeader();
+
+      if (!state.didInitialPushSync) {
+        state.didInitialPushSync = true;
+        ensureWebPushSubscribed(true).catch(() => {});
+        try {
+          const urlChatId = new URLSearchParams(window.location.search).get('chat_id');
+          if (urlChatId) {
+            const c = state.chats.get(urlChatId);
+            if (c) {
+              openChat(c.chat_id, c.platform, c.title, c.chat_type, c.avatar_url);
+            } else {
+              openChat(urlChatId, window.AnnaHubClient.extractPlatformCode(urlChatId), urlChatId, '', '');
+            }
+          }
+        } catch {
+          // ignore invalid query params
+        }
+      }
     } finally {
       el.syncBtn.disabled = false;
     }
@@ -1736,6 +1754,68 @@
     savePrefs();
   });
 
+  function urlBase64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const rawData = window.atob(base64);
+    const out = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; i++) {
+      out[i] = rawData.charCodeAt(i);
+    }
+    return out;
+  }
+
+  async function ensureWebPushSubscribed(silent) {
+    if (activeProtocol !== 'annahub') return false;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      if (!silent) showToast('此瀏覽器不支援背景 Web Push 推播');
+      return false;
+    }
+    if (!('Notification' in window) || Notification.permission !== 'granted') {
+      return false;
+    }
+    const token = client.token || '';
+    if (!token) return false;
+    const base = client.origin || window.location.origin;
+    try {
+      const keyResp = await fetch(base + '/web/api/push/public-key?access_token=' + encodeURIComponent(token));
+      if (!keyResp.ok) {
+        if (!silent) showToast('後端推播金鑰讀取失敗：' + keyResp.status);
+        return false;
+      }
+      const keyData = await keyResp.json();
+      if (!keyData || !keyData.public_key) return false;
+
+      const reg = await navigator.serviceWorker.ready;
+      let sub = await reg.pushManager.getSubscription();
+      if (!sub) {
+        sub = await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(keyData.public_key)
+        });
+      }
+
+      const subJson = sub.toJSON();
+      const saveResp = await fetch(base + '/web/api/push/subscribe?access_token=' + encodeURIComponent(token), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: subJson.endpoint,
+          keys: subJson.keys
+        })
+      });
+      if (!saveResp.ok) {
+        if (!silent) showToast('推播訂閱儲存失敗：' + saveResp.status);
+        return false;
+      }
+      if (!silent) showToast('已啟用背景推播（Web Push）');
+      return true;
+    } catch (err) {
+      if (!silent) showToast('啟用背景推播失敗：' + (err && err.message ? err.message : String(err)));
+      return false;
+    }
+  }
+
   el.settingRequestNotif.addEventListener('click', async () => {
     if (!('Notification' in window)) {
       showToast('此瀏覽器不支援桌面通知');
@@ -1743,7 +1823,24 @@
     }
     const perm = await Notification.requestPermission();
     showToast('通知權限：' + perm);
+    if (perm === 'granted') {
+      await ensureWebPushSubscribed(false);
+    }
   });
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      const data = event.data;
+      if (data && data.type === 'open_chat' && data.chat_id) {
+        const chat = state.chats.get(data.chat_id);
+        if (chat) {
+          openChat(chat.chat_id, chat.platform, chat.title, chat.chat_type, chat.avatar_url);
+        } else {
+          openChat(data.chat_id, window.AnnaHubClient.extractPlatformCode(data.chat_id), data.chat_id, '', '');
+        }
+      }
+    });
+  }
 
   el.lightboxCloseBtn.addEventListener('click', () => el.lightboxModal.classList.add('hidden'));
   el.lightboxModal.addEventListener('click', (e) => {

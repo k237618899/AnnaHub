@@ -30,6 +30,8 @@ namespace AnnaHub.Core.Hub
         private readonly List<PendingOutgoingSend> _pendingSends = new();
         private readonly object _pendingLock = new();
 
+        public event Action<HubMessageDto>? IncomingMessagePersisted;
+
         public HubRouterService(IHubRepository repository)
         {
             _repository = repository ?? throw new ArgumentNullException(nameof(repository));
@@ -679,6 +681,10 @@ namespace AnnaHub.Core.Hub
                     if (!isUpdate && (isHistory || !outcome.Inserted))
                     {
                         return;
+                    }
+                    if (!isUpdate && !isHistory && outcome.Inserted && !msg.IsOutgoing)
+                    {
+                        IncomingMessagePersisted?.Invoke(msg);
                     }
                 }
             }

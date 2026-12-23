@@ -1,4 +1,4 @@
-const CACHE_NAME = 'annanext-web-v8';
+const CACHE_NAME = 'annanext-web-v9';
 const SHELL_ASSETS = [
   '/web/',
   '/web/index.html',
@@ -43,5 +43,57 @@ self.addEventListener('fetch', (event) => {
         return resp;
       })
       .catch(() => caches.match(req).then((cached) => cached || caches.match('/web/index.html')))
+  );
+});
+
+self.addEventListener('push', (event) => {
+  let payload = { title: 'AnnaNext', body: '你有一則新訊息', chat_id: '', url: '/web/' };
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        payload = Object.assign(payload, parsed);
+      }
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title || 'AnnaNext', {
+      body: payload.body || '',
+      icon: '/web/icon.png',
+      badge: '/web/icon.png',
+      tag: payload.chat_id || 'annahub',
+      renotify: true,
+      data: {
+        url: payload.url || '/web/',
+        chat_id: payload.chat_id || ''
+      }
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const data = event.notification.data || {};
+  const targetUrl = data.url || '/web/';
+  const chatId = data.chat_id || '';
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const c of clients) {
+        if (c.url && c.url.indexOf('/web/') !== -1 && 'focus' in c) {
+          if (chatId) {
+            c.postMessage({ type: 'open_chat', chat_id: chatId });
+          }
+          return c.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
   );
 });
