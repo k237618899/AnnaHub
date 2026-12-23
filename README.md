@@ -11,7 +11,7 @@
 | 平台 | 整合方式 | 狀態 | 特色 |
 |---|---|---|---|
 | **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新、`base64://` 本機媒體外發 |
-| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（`--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
+| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)；支援 `--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
 | **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、外發與上傳端點 `X-Adapter-Token` 驗證（跨源重定向剝離） |
 | **Telegram** | 內建 `TelegramHubAdapter`（`WTelegramClient` + `QRCoder`） | ✅ 已可用 | `/setup` 網頁即時 **QR 掃碼登入 + 2FA 密碼互動驗證**（可選手機驗證碼模式）、**重啟免重掃自動續期**（`Users_GetUsers(InputUser.Self)`）、聊天室與發言者背景頭像同步（永久區免淘汰）、`-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯／已讀回執、`FetchMessageAsync` 舊圖回源重抓、**影片按需下載並轉碼 540p**、圖片壓縮 `1024px`、Unix `0700`/`0600` session 權限與日誌機敏值遮罩 |
 | **LINE** | Sidecar（低優先級評估） | 🧪 已完成 Spike | 評估結論：`evex-dev/linejs` / `softnetics/line-rs` 活躍但非官方方案有封號風險；Chrome Extension 預計 2027-01-26 停用（影響 `beeper/line`）；WeChat 暫不實作 |
