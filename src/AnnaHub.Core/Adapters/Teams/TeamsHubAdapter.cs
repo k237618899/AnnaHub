@@ -397,9 +397,9 @@ namespace AnnaHub.Core.Adapters.Teams
 
             foreach (var item in hostedContents)
             {
-                string? b64 = item["contentBytes"]?.Value<string>();
+                string? b64 = item["contentBytes"]?.Value<string>() ?? item["$content"]?.Value<string>();
                 if (string.IsNullOrWhiteSpace(b64)) continue;
-                string contentType = item["contentType"]?.Value<string>() ?? "image/png";
+                string contentType = item["contentType"]?.Value<string>() ?? item["$content-type"]?.Value<string>() ?? "image/png";
                 if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
 
                 try
