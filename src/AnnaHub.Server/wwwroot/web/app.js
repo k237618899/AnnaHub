@@ -219,6 +219,26 @@
     }
   }
 
+  const INITIAL_AVATAR_PALETTE = [
+    '#5B6EE1', '#2B7DE9', '#0EA5A4', '#16A34A', '#D97706',
+    '#E11D48', '#9333EA', '#6D28D9', '#0284C7', '#4F46E5'
+  ];
+
+  function colorForInitial(title) {
+    const s = (title || '?').trim();
+    let hash = 0;
+    for (let i = 0; i < s.length; i++) {
+      hash = ((hash << 5) - hash + s.charCodeAt(i)) | 0;
+    }
+    return INITIAL_AVATAR_PALETTE[Math.abs(hash) % INITIAL_AVATAR_PALETTE.length];
+  }
+
+  function applyInitialAvatar(box, title) {
+    box.textContent = buildInitial(title);
+    box.style.background = colorForInitial(title);
+    box.style.color = '#FFFFFF';
+  }
+
   function createAvatarElement(rawAvatarUrl, title, className) {
     const box = document.createElement('div');
     box.className = className || 'avatar';
@@ -226,13 +246,13 @@
     const resolved = client.resolveMediaUrl(rawAvatarUrl);
 
     if (!resolved) {
-      box.textContent = initial;
+      applyInitialAvatar(box, title);
       return box;
     }
 
     const failedAt = avatarFailedUntil.get(resolved);
     if (failedAt && failedAt > Date.now()) {
-      box.textContent = initial;
+      applyInitialAvatar(box, title);
       return box;
     }
 
@@ -244,10 +264,12 @@
       img.style.display = 'none';
       img.addEventListener('load', () => {
         img.style.display = '';
+        box.style.background = '';
+        box.style.color = '';
         box.textContent = '';
         box.appendChild(img);
       }, { once: true });
-      box.textContent = initial;
+      applyInitialAvatar(box, title);
       box.appendChild(img);
       hubAvatarQueue.push({ img, url: resolved, initial, box, attempt: 0 });
       queueMicrotask(pumpHubAvatarQueue);
@@ -258,7 +280,7 @@
     img.src = resolved;
     img.addEventListener('error', () => {
       clearChildren(box);
-      box.textContent = initial;
+      applyInitialAvatar(box, title);
     });
     box.appendChild(img);
     return box;
@@ -1308,18 +1330,58 @@
     const replyTo = state.replyTarget ? state.replyTarget.message_id : null;
     clearReplyTarget();
 
-    const sent = await client.call('messages.send', plat, {
+    const clientMsgId = 'web_' + Date.now() + '_' + Math.random().toString(16).slice(2, 8);
+    const primary = getPrimaryPlatform();
+    const optimistic = {
+      platform: plat,
       chat_id: chatId,
+      message_id: clientMsgId,
+      sender_id: primary ? primary.self_id : 'me',
+      sender_name: primary ? (primary.self_name || 'Me') : 'Me',
+      sender_avatar_url: resolveSelfAvatarUrl(primary),
+      timestamp: Date.now(),
+      is_outgoing: true,
       segments,
       reply_to_message_id: replyTo || undefined,
-      client_msg_id: 'web_' + Date.now() + '_' + Math.random().toString(16).slice(2, 8)
-    });
+      _optimistic: true
+    };
 
-    if (sent && sent.message_id) {
-      mergeMessages(chatId, [sent]);
-      updateChatFromMessage(sent, false);
-      if (state.activeChatId === chatId) renderMessages(true);
-      renderSidebar();
+    mergeMessages(chatId, [optimistic]);
+    updateChatFromMessage(optimistic, false);
+    if (state.activeChatId === chatId) {
+      appendOrUpdateMessageRow(optimistic, true);
+    }
+    scheduleRenderSidebar();
+
+    try {
+      const sent = await client.call('messages.send', plat, {
+        chat_id: chatId,
+        segments,
+        reply_to_message_id: replyTo || undefined,
+        client_msg_id: clientMsgId
+      });
+
+      if (sent && sent.message_id) {
+        const list = state.messages.get(chatId) || [];
+        const tempIdx = list.findIndex((m) => m && m.message_id === clientMsgId);
+        if (tempIdx >= 0) list.splice(tempIdx, 1);
+        mergeMessages(chatId, [sent]);
+        updateChatFromMessage(sent, false);
+        if (state.activeChatId === chatId) {
+          const tempEl = Array.from(el.messagesScroll.children).find((n) => n.dataset && n.dataset.msgId === clientMsgId);
+          const realEl = buildMessageRow(sent);
+          if (tempEl) tempEl.replaceWith(realEl);
+          else appendOrUpdateMessageRow(sent, false);
+        }
+        scheduleRenderSidebar();
+      }
+    } catch (err) {
+      const tempEl = Array.from(el.messagesScroll.children).find((n) => n.dataset && n.dataset.msgId === clientMsgId);
+      if (tempEl) tempEl.remove();
+      const list = state.messages.get(chatId) || [];
+      const tempIdx = list.findIndex((m) => m && m.message_id === clientMsgId);
+      if (tempIdx >= 0) list.splice(tempIdx, 1);
+      throw err;
     }
   }
 
@@ -1543,12 +1605,16 @@
       moreBtn.style.marginTop = '6px';
       moreBtn.textContent = '載入更多表情...';
       moreBtn.addEventListener('click', async () => {
+        const prevScroll = el.popoverPanel.scrollTop;
         moreBtn.disabled = true;
         moreBtn.textContent = '載入中...';
         state.stickersCount += 48;
         state.stickersLoaded = false;
         state.popoverMode = null;
         await openEmojiPopover('sticker');
+        requestAnimationFrame(() => {
+          el.popoverPanel.scrollTop = prevScroll;
+        });
       });
       grid.appendChild(moreBtn);
     }

@@ -58,6 +58,14 @@
 
 > **提示**：請先在個人 OneDrive 手動建立 `/AnnaTeamsBridge`、`/AnnaTeamsBridge/msgs` 與 `/AnnaTeamsBridge/outbox` 三個資料夾。
 
+### （選配）接收 Teams 內嵌圖片（`hostedContents`）
+
+`TeamsHubAdapter` 已支援解析每則訊息內的 `hostedContents` 陣列（內含 Base64 `contentBytes` 與 `contentType`），自動轉存至媒體快取並顯示為圖片氣泡。若要啟用，請在 Flow 1 的子動作 `4a` 之後：
+1. 對含 `<img` 的訊息呼叫 `GET https://graph.microsoft.com/v1.0/me/chats/{chatId}/messages/{messageId}/hostedContents`。
+2. 將回傳的 `value` 陣列附加到該訊息物件的 `hostedContents` 欄位再寫入 `/AnnaTeamsBridge/msgs/{sanitizedId}.json`。
+
+若未設定此步驟，入站圖片仍會安全顯示為 `[image]` 文字。
+
 ---
 
 ## 步驟二：建立 Flow 2（發送訊息回 Teams）

@@ -290,6 +290,47 @@ namespace AnnaHub.Core.Adapters.Teams
             return sb.ToString().Trim();
         }
 
+        private async Task<List<HubSegmentDto>> ExtractHostedContentImagesAsync(JArray? hostedContents, string rawMid, CancellationToken ct)
+        {
+            var result = new List<HubSegmentDto>();
+            if (hostedContents == null || hostedContents.Count == 0 || _mediaStore is not MediaProxyService proxy)
+            {
+                return result;
+            }
+
+            foreach (var item in hostedContents)
+            {
+                string? b64 = item["contentBytes"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(b64)) continue;
+                string contentType = item["contentType"]?.Value<string>() ?? "image/png";
+                if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
+
+                try
+                {
+                    int comma = b64.IndexOf(',');
+                    string rawB64 = comma >= 0 ? b64.Substring(comma + 1) : b64;
+                    byte[] bytes = Convert.FromBase64String(rawB64);
+                    if (bytes.Length == 0) continue;
+
+                    string ext = contentType.Contains("jpeg", StringComparison.OrdinalIgnoreCase) || contentType.Contains("jpg", StringComparison.OrdinalIgnoreCase)
+                        ? ".jpg"
+                        : (contentType.Contains("gif", StringComparison.OrdinalIgnoreCase) ? ".gif" : ".png");
+                    await using var ms = new MemoryStream(bytes);
+                    var (_, url) = await proxy.SaveUploadAsync(ms, $"teams_{rawMid}{ext}", contentType, ct, persistent: false).ConfigureAwait(false);
+                    if (!string.IsNullOrWhiteSpace(url))
+                    {
+                        result.Add(new HubSegmentDto { Type = "image", Url = url, MimeType = contentType });
+                    }
+                }
+                catch
+                {
+                    // Skip malformed inline image payloads
+                }
+            }
+
+            return result;
+        }
+
         public static JObject BuildGraphBody(IReadOnlyList<HubSegmentDto> segments)
         {
             var html = new StringBuilder();
@@ -587,8 +628,25 @@ namespace AnnaHub.Core.Adapters.Teams
 
                         var bodyObj = mo["body"] as JObject;
                         string bodyHtml = bodyObj?["content"]?.ToString() ?? string.Empty;
+                        var segments = new List<HubSegmentDto>();
+                        var imageSegments = await ExtractHostedContentImagesAsync(mo["hostedContents"] as JArray, rawMid, ct).ConfigureAwait(false);
                         string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
-                        if (string.IsNullOrWhiteSpace(text)) text = "[Empty]";
+                        if (imageSegments.Count > 0 && string.Equals(text.Trim(), "[image]", StringComparison.OrdinalIgnoreCase))
+                        {
+                            text = string.Empty;
+                        }
+                        if (!string.IsNullOrWhiteSpace(text))
+                        {
+                            segments.Add(new HubSegmentDto { Type = "text", Text = text });
+                        }
+                        if (imageSegments.Count > 0)
+                        {
+                            segments.AddRange(imageSegments);
+                        }
+                        if (segments.Count == 0)
+                        {
+                            segments.Add(new HubSegmentDto { Type = "text", Text = "[Empty]" });
+                        }
                         long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
 
                         var dto = new HubMessageDto
@@ -601,7 +659,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             SenderAvatarUrl = string.Empty,
                             Timestamp = tsMs,
                             IsOutgoing = isSelf,
-                            Segments = new List<HubSegmentDto> { new() { Type = "text", Text = text } }
+                            Segments = segments
                         };
 
                         if (latestMsg == null || dto.Timestamp >= latestMsg.Timestamp)
