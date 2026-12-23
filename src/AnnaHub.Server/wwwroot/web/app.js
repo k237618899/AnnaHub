@@ -1489,6 +1489,65 @@
     if (e.target === el.lightboxModal) el.lightboxModal.classList.add('hidden');
   });
 
+  // Sidebar resizable width
+  const SIDEBAR_WIDTH_KEY = 'anna_web_sidebar_width';
+  const paneResizer = document.getElementById('pane-resizer');
+  function applySidebarWidth(widthPx) {
+    const clamped = Math.max(240, Math.min(560, Math.round(widthPx)));
+    el.workspace.style.setProperty('--sidebar-width', clamped + 'px');
+    return clamped;
+  }
+  try {
+    const savedWidth = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (savedWidth >= 240 && savedWidth <= 560) {
+      applySidebarWidth(savedWidth);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (paneResizer) {
+    let dragging = false;
+    paneResizer.addEventListener('pointerdown', (e) => {
+      if (window.innerWidth < 768) return;
+      dragging = true;
+      paneResizer.classList.add('dragging');
+      paneResizer.setPointerCapture(e.pointerId);
+      e.preventDefault();
+    });
+    paneResizer.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const rect = el.workspace.getBoundingClientRect();
+      applySidebarWidth(e.clientX - rect.left);
+    });
+    const endDrag = (e) => {
+      if (!dragging) return;
+      dragging = false;
+      paneResizer.classList.remove('dragging');
+      try {
+        paneResizer.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore release errors
+      }
+      const rect = el.workspace.getBoundingClientRect();
+      const finalWidth = applySidebarWidth(e.clientX - rect.left);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(finalWidth));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    paneResizer.addEventListener('pointerup', endDrag);
+    paneResizer.addEventListener('pointercancel', endDrag);
+    paneResizer.addEventListener('dblclick', () => {
+      const resetWidth = applySidebarWidth(340);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(resetWidth));
+      } catch {
+        // ignore storage errors
+      }
+    });
+  }
+
   // Boot
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('/web/sw.js', { scope: '/web/' }).catch(() => {});

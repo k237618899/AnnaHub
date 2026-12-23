@@ -5,11 +5,11 @@
   const KEY_TOKEN = 'anna_web_token';
 
   const PLATFORM_META = {
-    qq: { code: 'qq', label: 'QQ', short: 'QQ', color: '#12B7F5' },
-    telegram: { code: 'telegram', label: 'Telegram', short: 'TG', color: '#26A5E4' },
-    whatsapp: { code: 'whatsapp', label: 'WhatsApp', short: 'WA', color: '#25D366' },
-    teams: { code: 'teams', label: 'Teams', short: 'TMS', color: '#5B5FC7' },
-    line: { code: 'line', label: 'LINE', short: 'LINE', color: '#06C755' }
+    qq: { code: 'qq', label: 'QQ', short: 'QQ', color: '#0EA5E9' },
+    telegram: { code: 'telegram', label: 'Telegram', short: 'TG', color: '#1D4ED8' },
+    whatsapp: { code: 'whatsapp', label: 'WhatsApp', short: 'WA', color: '#16A34A' },
+    teams: { code: 'teams', label: 'Teams', short: 'TMS', color: '#6D28D9' },
+    line: { code: 'line', label: 'LINE', short: 'LINE', color: '#65A30D' }
   };
 
   class AnnaHubClient {
