@@ -1,9 +1,10 @@
-const CACHE_NAME = 'annanext-web-v2';
+const CACHE_NAME = 'annanext-web-v3';
 const SHELL_ASSETS = [
   '/web/',
   '/web/index.html',
   '/web/styles.css',
   '/web/hub-client.js',
+  '/web/onebot-client.js',
   '/web/app.js',
   '/web/manifest.json',
   '/web/icon.png'

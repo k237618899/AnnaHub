@@ -27,8 +27,16 @@
       </div>
 
       <div class="form-group">
-        <label for="login-server-url">AnnaHub 位址（留空使用目前同源位址）</label>
-        <input id="login-server-url" type="url" placeholder="例如 https://hub.example.com:5100">
+        <label for="login-protocol">連線協定</label>
+        <select id="login-protocol" style="width:100%;padding:10px 12px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:#FAF9FD;color:var(--text);">
+          <option value="annahub">AnnaHub（多平台聚合）</option>
+          <option value="onebot11">OneBot 11（直連 QQ WebSocket）</option>
+        </select>
+      </div>
+
+      <div class="form-group">
+        <label for="login-server-url">伺服器位址（AnnaHub 可留空使用同源位址）</label>
+        <input id="login-server-url" type="url" placeholder="例如 https://hub.example.com:5100 或 ws://127.0.0.1:3001">
       </div>
 
       <div class="form-group">
@@ -160,6 +168,7 @@
   <div id="toast-banner" class="toast-banner hidden"></div>
 
   <script src="/web/hub-client.js"></script>
+  <script src="/web/onebot-client.js"></script>
   <script src="/web/app.js"></script>
 </body>
 </html>

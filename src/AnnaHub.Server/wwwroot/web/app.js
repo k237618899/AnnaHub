@@ -12,6 +12,7 @@
   const el = {
     loginOverlay: document.getElementById('login-overlay'),
     loginForm: document.getElementById('login-form'),
+    loginProtocol: document.getElementById('login-protocol'),
     loginServerUrl: document.getElementById('login-server-url'),
     loginToken: document.getElementById('login-token'),
     loginError: document.getElementById('login-error'),
@@ -93,10 +94,18 @@
     toastTimer: null
   };
 
-  const client = new window.AnnaHubClient({
-    onEvent: handleHubEvent,
-    onStatusChange: handleStatusChange
-  });
+  function createClientForProtocol(protocol) {
+    const opts = { onEvent: handleHubEvent, onStatusChange: handleStatusChange };
+    if (protocol === 'onebot11' && typeof window.OneBot11WebClient === 'function') {
+      return new window.OneBot11WebClient(opts);
+    }
+    return new window.AnnaHubClient(opts);
+  }
+
+  let activeProtocol = (() => {
+    try { return localStorage.getItem('anna_web_protocol') || 'annahub'; } catch { return 'annahub'; }
+  })();
+  let client = createClientForProtocol(activeProtocol);
 
   function loadPrefs() {
     try {
@@ -212,7 +221,15 @@
     }
   }
 
-  async function performLogin(serverUrl, token, isAuto) {
+  async function performLogin(serverUrl, token, isAuto, protocol) {
+    const selectedProto = protocol || (el.loginProtocol ? el.loginProtocol.value : 'annahub');
+    if (selectedProto !== activeProtocol) {
+      try { client.disconnect(); } catch { /* ignore */ }
+      activeProtocol = selectedProto;
+      client = createClientForProtocol(activeProtocol);
+    }
+    try { localStorage.setItem('anna_web_protocol', activeProtocol); } catch { /* ignore */ }
+
     el.loginError.classList.add('hidden');
     el.loginSubmit.disabled = true;
     el.loginSubmit.textContent = '連線中...';
@@ -222,7 +239,7 @@
       client.saveConfig({ serverUrl, token });
       el.loginOverlay.classList.add('hidden');
       el.appShell.classList.remove('hidden');
-      el.settingServerDisplay.textContent = client.origin;
+      el.settingServerDisplay.textContent = client.origin || serverUrl;
       await syncAll();
     } catch (err) {
       const msg = err && err.message ? err.message : '無法連線至伺服器';
@@ -1241,8 +1258,16 @@
   // Event Bindings
   el.loginForm.addEventListener('submit', (e) => {
     e.preventDefault();
-    performLogin(el.loginServerUrl.value, el.loginToken.value, false);
+    performLogin(el.loginServerUrl.value, el.loginToken.value, false, el.loginProtocol ? el.loginProtocol.value : 'annahub');
   });
+
+  if (el.loginProtocol) {
+    el.loginProtocol.addEventListener('change', () => {
+      el.loginServerUrl.placeholder = el.loginProtocol.value === 'onebot11'
+        ? '例如 ws://127.0.0.1:3001'
+        : '例如 https://hub.example.com:5100（留空使用同源位址）';
+    });
+  }
 
   el.syncBtn.addEventListener('click', () => {
     syncAll().then(() => showToast('同步完成')).catch(() => {});
@@ -1394,9 +1419,10 @@
   }
 
   const stored = client.getStoredConfig();
+  if (el.loginProtocol) el.loginProtocol.value = activeProtocol;
   el.loginServerUrl.value = stored.serverUrl;
   el.loginToken.value = stored.token;
   if (stored.token || stored.serverUrl) {
-    performLogin(stored.serverUrl, stored.token, true);
+    performLogin(stored.serverUrl, stored.token, true, activeProtocol);
   }
 })();
