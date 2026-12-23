@@ -331,15 +331,43 @@ namespace AnnaHub.Server.Security
 
         private static Fido2 CreateFido2(HttpContext ctx)
         {
-            string host = ctx.Request.Host.HasValue ? ctx.Request.Host.Host : "localhost";
-            string origin = ctx.Request.Host.HasValue
-                ? $"{ctx.Request.Scheme}://{ctx.Request.Host.Value}"
-                : "http://localhost";
+            string? forwardedProto = ctx.Request.Headers["X-Forwarded-Proto"].ToString()
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault();
+            string? forwardedHost = ctx.Request.Headers["X-Forwarded-Host"].ToString()
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault();
+
+            string scheme = !string.IsNullOrWhiteSpace(forwardedProto)
+                ? forwardedProto
+                : (string.IsNullOrWhiteSpace(ctx.Request.Scheme) ? "http" : ctx.Request.Scheme);
+
+            string hostValue = !string.IsNullOrWhiteSpace(forwardedHost)
+                ? forwardedHost
+                : (ctx.Request.Host.HasValue ? ctx.Request.Host.Value : "localhost");
+
+            string origin = $"{scheme}://{hostValue}";
+            string host = hostValue;
+
+            // Behind reverse proxies (e.g., Lucky/Cloudflare) that rewrite Host to the LAN IP,
+            // prefer the browser's Origin header when present so rpId matches the active domain.
+            string originHeader = ctx.Request.Headers.Origin.ToString();
+            if (!string.IsNullOrWhiteSpace(originHeader) &&
+                Uri.TryCreate(originHeader, UriKind.Absolute, out var originUri) &&
+                (originUri.Scheme == Uri.UriSchemeHttps || originUri.Scheme == Uri.UriSchemeHttp))
+            {
+                origin = originUri.GetLeftPart(UriPartial.Authority);
+                host = originUri.Host;
+            }
+            else if (Uri.TryCreate(origin, UriKind.Absolute, out var fallbackUri))
+            {
+                host = fallbackUri.Host;
+            }
 
             return new Fido2(new Fido2Configuration
             {
-                ServerDomain = host,
-                ServerName = "AnnaHub",
+                RPID = host,
+                RPName = "AnnaHub",
                 Origins = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { origin }
             });
         }
