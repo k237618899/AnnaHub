@@ -747,7 +747,10 @@ namespace AnnaHub.Core.Adapters.Teams
                         }
 
                         string seenKey = $"{nativeChatId}:{rawMid}";
-                        if (_seenMessageKeys.Add(seenKey))
+                        bool hasImages = imageSegments.Count > 0;
+                        bool isNewMsg = _seenMessageKeys.Add(seenKey);
+                        bool isNewImageUpgrade = hasImages && _seenMessageKeys.Add(seenKey + ":img");
+                        if (isNewMsg || isNewImageUpgrade)
                         {
                             var outcome = await _repository.UpsertMessageAsync(dto, ct).ConfigureAwait(false);
                             if (_initialized && outcome.Inserted)
@@ -761,6 +764,16 @@ namespace AnnaHub.Core.Adapters.Teams
                                 });
                                 newMsgCount++;
                                 chatNewMsgs++;
+                            }
+                            else if (_initialized && isNewImageUpgrade && !outcome.Inserted)
+                            {
+                                EventReceived?.Invoke(this, new HubAdapterEvent
+                                {
+                                    Platform = Platform,
+                                    Event = "message.updated",
+                                    Timestamp = dto.Timestamp,
+                                    Data = JToken.FromObject(dto)
+                                });
                             }
                         }
                     }
