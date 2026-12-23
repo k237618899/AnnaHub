@@ -1,5 +1,21 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.4.0` — 2026-12-23)
+
+- [x] **內建響應式 `/web/` PWA 客戶端**：
+  - [x] 支援桌面雙欄與行動端單欄響應式佈局、Service Worker 離線殼層、統一 `icon.png` 與 iOS standalone 安全區域修正（`apple-mobile-web-app-status-bar-style: default`、`position: fixed; inset: 0`）。
+  - [x] 支援 **AnnaHub 多平台聚合**與 **OneBot 11 直連 WebSocket** 雙協定切換（`onebot-client.js`，含 Mixed Content 防護與 `base64://` 上傳）。
+  - [x] 頂欄本人頭像、外發訊息頭像、收藏表情分頁「載入更多」（上限 300）、Telegram `face` 文字回退、`<meta name="referrer" content="no-referrer">`。
+  - [x] **區隔清楚的平台徽章配色**（`QQ` `#0EA5E9`、`TG` `#1D4ED8`、`WA` `#16A34A`、`TMS` `#6D28D9`、`LINE` `#65A30D`）、自動換行不裁切的篩選按鈕、可自由拖曳調整寬度的左側列表欄（`240px–560px`、`localStorage` 記憶、雙擊重設 `340px`）。
+  - [x] **局部增量更新與防閃爍**：`Chats` 與 `Groups` 改為 keyed DOM 更新（重用 `<img>` 頭像不閃爍）、`Friends` 支援依 `category_order` 排序且預設收合的可摺疊分組；聊天室改為增量附加訊息與貼底自動捲動（圖片載入完成後仍保持貼底）。
+  - [x] 修正部分 `chat.updated` 事件覆蓋 `unread_count`、`is_pinned`、`is_muted` 的問題。
+- [x] **Cloudflare / 反代頭像穩定度與目錄回填**：
+  - [x] `MediaEndpoints.cs` 為 `/media/avatar_*` 加上 `Cache-Control: private, max-age=604800, immutable`（其他 `/media/*` 為 `private, max-age=86400`），避免瀏覽器重載時重複打回來源站。
+  - [x] `/web/` 端 `/media/` 頭像加入最多 **4** 條併發佇列、失敗自動重試一次（`800ms`）與 60 秒冷卻。
+  - [x] `PgHubRepository.ListContactsAsync` / `ListGroupsAsync` 補上 `COALESCE(..., hub_chats.avatar_url)`，一次回填 Web／UWP／Android 三端的 Telegram 群組與好友頭像。
+  - [x] 修復 SPA Fallback 路由（`:nonfile` 約束），確保靜態資源正確回傳 `Content-Type`。
+- [x] **文件**：新增 [Microsoft Teams Power Automate 橋接設定指南](docs/TEAMS_POWER_AUTOMATE.md)。
+
 ## 已完成里程碑 (`v0.3.0` — 2026-12-22)
 
 - [x] **Telegram 穩定度與頭像完整性**：
@@ -61,10 +77,11 @@
 
 ## 待辦與後續計畫
 
-- [ ] **Web 雙軌託管與直連 `wss://` 支援（規劃中）**：
+- [ ] **Web 雙軌託管與直連 `wss://` 支援（進行中）**：
   - [ ] **公網 VPS 直接部署 & 內網 STUN `wss://` 範例**：提供標準 VPS（80/443 自動 TLS，Docker Compose 一鍵開站）與家庭內網 / IPv6 + STUN 直連（Cloudflare DNS-01 灰雲朵，零 CDN 減速）兩種部署範例，支援 `wss://` 與 `https://.../media`，並提供 iOS 9 相容（ZeroSSL / 根憑證描述檔）說明。
   - [ ] **HTTP 長輪詢 Fallback API**（如 `GET /lite/api/poll`、`POST /lite/api/send`）：相容不支援 RFC 6455 `WebSocket` 與 TLS 1.2 的古董瀏覽器（如 **Android 2.3.4 Xperia Play 原廠瀏覽器**、iOS 5/6 等）。
-  - [ ] **託管 `/web/` 現代 PWA 與 `/lite/` 極輕量 ES5 前端**：共用同一套 `/ws` 與 `/media` API，並於 `/web/` 偵測舊瀏覽器時自動導向 `/lite/`。
+  - [x] **託管 `/web/` 現代 PWA 前端**：已完成響應式雙欄／行動版 UI、AnnaHub 與 OneBot 11 雙協定直連、限流重試與 iOS PWA 適配。
+  - [ ] **託管 `/lite/` 極輕量 ES5 前端**：共用同一套 `/ws` 與 `/media` API，並於 `/web/` 偵測舊瀏覽器時自動導向 `/lite/`。
   - [ ] **Web Push（VAPID）推播支援**：提供 iOS 16.4+ PWA 加入主畫面後的鎖屏推播能力（免 $99 Apple Developer 憑證與 7 天重簽）。
 - [ ] **LINE Sidecar（`adapters/line-adapter`，低優先級）**：視未來副號測試需求評估 `softnetics/line-rs` 或 `evex-dev/linejs` 接入 `/internal/adapter`（WeChat 暫不實作）。
 - [ ] **Telegram 進階整理與體驗**：

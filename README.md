@@ -14,6 +14,7 @@
 | **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)；支援 `--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
 | **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、外發與上傳端點 `X-Adapter-Token` 驗證（跨源重定向剝離） |
 | **Telegram** | 內建 `TelegramHubAdapter`（`WTelegramClient` + `QRCoder`） | ✅ 已可用 | `/setup` 網頁即時 **QR 掃碼登入 + 2FA 密碼互動驗證**（可選手機驗證碼模式）、**重啟免重掃自動續期**（`Users_GetUsers(InputUser.Self)`）、聊天室與發言者背景頭像同步（永久區免淘汰）、`-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯／已讀回執、`FetchMessageAsync` 舊圖回源重抓、**影片按需下載並轉碼 540p**、圖片壓縮 `1024px`、Unix `0700`/`0600` session 權限與日誌機敏值遮罩 |
+| **Web PWA（`/web/`）** | 內建靜態託管 | ✅ 已可用 | 響應式雙欄／行動版 UI、支援 **AnnaHub 多平台聚合**與 **OneBot 11 直連 WS**、keyed DOM 局部更新、可拖曳列表欄寬、可摺疊好友分組、區隔平台徽章顏色、4 條併發限流與自動重試、iOS standalone PWA 適配 |
 | **LINE** | Sidecar（低優先級評估） | 🧪 已完成 Spike | 評估結論：`evex-dev/linejs` / `softnetics/line-rs` 活躍但非官方方案有封號風險；Chrome Extension 預計 2027-01-26 停用（影響 `beeper/line`）；WeChat 暫不實作 |
 
 ---
@@ -139,7 +140,7 @@ AnnaHub/
 
 - **彈性部署與 `wss://` 支援**：既支援**直接部署於一般公網 VPS**（Docker Compose 一鍵上線，搭配標準 80/443 自動簽發 TLS 憑證），也支援**家庭內網 / IPv6 實體機 + STUN 直連**（Caddy + Cloudflare DNS-01 灰雲朵直連，零 CDN 減速），一次解決 Mixed Content、CORS、PWA 與麥克風權限限制；iOS 9 等舊系統可搭配 ZeroSSL 或單次信任描述檔。
 - **Web 雙軌前端託管**：
-  - **`/web/`（現代 PWA 版）**：面向 iOS 16.4+（支援加入主畫面 + Web Push 鎖屏推播，免開發者憑證與 7 天重簽）、現代 Android 與桌面瀏覽器，支援 `MediaRecorder` 語音錄製與響應式雙欄 UI。
+  - **`/web/`（現代 PWA 版，已上線）**：面向 iOS 16.4+（後續再補 Web Push 鎖屏推播）、現代 Android 與桌面瀏覽器，支援 AnnaHub 與 OneBot 11 雙協定切換、`MediaRecorder` 語音錄製與響應式雙欄 UI。
   - **`/lite/`（極輕量 ES5 版 + HTTP 輪詢 Fallback）**：零框架（約 20–40 KB），專為 **iPhone 4s / iPod touch 5（iOS 9.3.5/9.3.6）**、**Sony Ericsson Xperia Play（Android 2.3.4 / 4.x）** 等 512 MB RAM 經典裝置設計，直接複用伺服器端 540p H.264 Baseline MP4 與 1024px JPEG。
 - **LINE Sidecar（低優先級）**：未來視需要評估接入 `adapters/line-adapter`。
 
