@@ -266,12 +266,46 @@
     }
   }
 
+  function resolveSelfAvatarUrl(primary) {
+    if (!primary) return '';
+    if (primary.avatar_url) return client.resolveMediaUrl(primary.avatar_url);
+
+    const selfId = primary.self_id || '';
+    if (selfId) {
+      const chat = state.chats.get(selfId);
+      if (chat && chat.avatar_url) return client.resolveMediaUrl(chat.avatar_url);
+      const contact = state.contacts.find((u) => u && u.user_id === selfId && u.avatar_url);
+      if (contact) return client.resolveMediaUrl(contact.avatar_url);
+
+      const plat = (primary.platform || window.AnnaHubClient.extractPlatformCode(selfId)).toLowerCase();
+      if (plat === 'qq') {
+        const m = /(\d{5,15})$/.exec(selfId);
+        if (m) return 'https://q1.qlogo.cn/g?b=qq&nk=' + m[1] + '&s=100';
+      }
+    }
+    return '';
+  }
+
   function updateSelfHeader() {
     const primary = state.platforms.find((p) => p && p.connected && (p.self_name || p.self_id)) || state.platforms[0];
+    clearChildren(el.selfAvatar);
     if (primary) {
       const label = primary.self_name || primary.self_id || 'AnnaNext';
       el.selfName.textContent = label;
-      el.selfAvatar.textContent = buildInitial(label);
+      const initial = buildInitial(label);
+      const avatarUrl = resolveSelfAvatarUrl(primary);
+      if (avatarUrl) {
+        const img = document.createElement('img');
+        img.src = avatarUrl;
+        img.alt = label;
+        img.addEventListener('error', () => {
+          clearChildren(el.selfAvatar);
+          el.selfAvatar.textContent = initial;
+        });
+        el.selfAvatar.appendChild(img);
+      } else {
+        el.selfAvatar.textContent = initial;
+      }
     } else {
       el.selfName.textContent = 'AnnaNext';
       el.selfAvatar.textContent = 'A';
