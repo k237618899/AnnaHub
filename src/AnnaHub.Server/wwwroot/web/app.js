@@ -84,6 +84,7 @@
     openGen: 0,
     replyTarget: null,
     stickers: [],
+    stickersCount: 48,
     stickersLoaded: false,
     popoverMode: null,     // null | 'emoji' | 'sticker'
     recorder: null,
@@ -286,8 +287,12 @@
     return '';
   }
 
+  function getPrimaryPlatform() {
+    return state.platforms.find((p) => p && p.connected && (p.self_name || p.self_id)) || state.platforms[0] || null;
+  }
+
   function updateSelfHeader() {
-    const primary = state.platforms.find((p) => p && p.connected && (p.self_name || p.self_id)) || state.platforms[0];
+    const primary = getPrimaryPlatform();
     clearChildren(el.selfAvatar);
     if (primary) {
       const label = primary.self_name || primary.self_id || 'AnnaNext';
@@ -656,7 +661,8 @@
     const row = document.createElement('div');
     row.className = 'msg-row' + (msg.is_outgoing ? ' out' : '');
 
-    row.appendChild(createAvatarElement(msg.sender_avatar_url, msg.sender_name || msg.sender_id, 'msg-avatar'));
+    const avatarSrc = msg.sender_avatar_url || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : '');
+    row.appendChild(createAvatarElement(avatarSrc, msg.sender_name || msg.sender_id, 'msg-avatar'));
 
     const wrap = document.createElement('div');
     wrap.className = 'msg-bubble-wrap';
@@ -992,7 +998,7 @@
         try {
           new Notification(chat.title || chatId, {
             body: (msg.sender_name ? msg.sender_name + ': ' : '') + buildPreview(msg.segments),
-            icon: '/web/icon.svg'
+            icon: '/web/icon.png'
           });
         } catch {
           // ignore notification errors on restricted environments
@@ -1118,7 +1124,7 @@
       loading.style.fontSize = '12px';
       grid.appendChild(loading);
       try {
-        const list = await client.call('stickers.list', state.activeChatPlatform || 'qq', { count: 48 });
+        const list = await client.call('stickers.list', 'qq', { count: state.stickersCount });
         state.stickers = Array.isArray(list) ? list : [];
         state.stickersLoaded = true;
       } catch {
@@ -1155,6 +1161,24 @@
         }
       });
       grid.appendChild(b);
+    }
+
+    if (state.stickers.length > 0 && state.stickers.length >= Math.min(20, state.stickersCount) && state.stickersCount < 300) {
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn-secondary';
+      moreBtn.style.gridColumn = '1 / -1';
+      moreBtn.style.marginTop = '6px';
+      moreBtn.textContent = '載入更多表情...';
+      moreBtn.addEventListener('click', async () => {
+        moreBtn.disabled = true;
+        moreBtn.textContent = '載入中...';
+        state.stickersCount += 48;
+        state.stickersLoaded = false;
+        state.popoverMode = null;
+        await openEmojiPopover('sticker');
+      });
+      grid.appendChild(moreBtn);
     }
   }
 

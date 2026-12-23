@@ -1,4 +1,4 @@
-const CACHE_NAME = 'annanext-web-v1';
+const CACHE_NAME = 'annanext-web-v2';
 const SHELL_ASSETS = [
   '/web/',
   '/web/index.html',
@@ -6,7 +6,7 @@ const SHELL_ASSETS = [
   '/web/hub-client.js',
   '/web/app.js',
   '/web/manifest.json',
-  '/web/icon.svg'
+  '/web/icon.png'
 ];
 
 self.addEventListener('install', (event) => {

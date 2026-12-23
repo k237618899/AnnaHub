@@ -1204,6 +1204,10 @@ namespace AnnaHub.Core.Adapters.Telegram
                 {
                     textBuilder.Append(seg.Text ?? string.Empty);
                 }
+                else if (segType == "face")
+                {
+                    textBuilder.Append(!string.IsNullOrEmpty(seg.Text) ? seg.Text : $"[Emoji:{seg.TargetId}]");
+                }
                 else if (segType is "at" or "mention")
                 {
                     textBuilder.Append(!string.IsNullOrEmpty(seg.Text) ? seg.Text : $"@{seg.TargetName ?? seg.TargetId}");
