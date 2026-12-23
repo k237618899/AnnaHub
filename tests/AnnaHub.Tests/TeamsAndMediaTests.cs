@@ -1,11 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
+using System.Net.Http;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Contracts;
 using AnnaHub.Core.Adapters.Teams;
 using AnnaHub.Core.Media;
+using AnnaHub.Core.Storage;
 using Newtonsoft.Json.Linq;
 using Xunit;
 
@@ -105,6 +109,179 @@ namespace AnnaHub.Tests
                 {
                     Directory.Delete(tempDir, recursive: true);
                 }
+            }
+        }
+
+        private sealed class CapturingHttpHandler : HttpMessageHandler
+        {
+            private readonly HttpStatusCode _statusCode;
+            private readonly string _responseBody;
+            public int CallCount { get; private set; }
+            public Uri? LastUri { get; private set; }
+            public string? LastBody { get; private set; }
+            public string? LastContentType { get; private set; }
+
+            public CapturingHttpHandler(HttpStatusCode statusCode = HttpStatusCode.Accepted, string responseBody = "")
+            {
+                _statusCode = statusCode;
+                _responseBody = responseBody;
+            }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                CallCount++;
+                LastUri = request.RequestUri;
+                LastContentType = request.Content?.Headers.ContentType?.MediaType;
+                LastBody = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : null;
+                return new HttpResponseMessage(_statusCode)
+                {
+                    Content = new StringContent(_responseBody, Encoding.UTF8, "text/plain")
+                };
+            }
+        }
+
+        private sealed class NoOpTeamsRepo : IHubRepository
+        {
+            public Task InitializeAsync(CancellationToken ct = default) => Task.CompletedTask;
+            public Task UpsertChatAsync(HubChatDto chat, CancellationToken ct = default) => Task.CompletedTask;
+            public Task<HubPageResult<HubChatDto>> ListChatsAsync(string? platform, string? cursor, int limit, CancellationToken ct = default)
+                => Task.FromResult(new HubPageResult<HubChatDto> { Items = new List<HubChatDto>(), HasMore = false });
+            public Task<bool> SetChatFlagsAsync(string platform, string chatId, bool? isPinned, bool? isMuted, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<bool> MarkChatReadAsync(string platform, string chatId, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default)
+                => Task.FromResult(new UpsertMessageOutcome(true, false, message));
+            public Task<bool> ReplaceMessageIdAsync(string platform, string chatId, string oldMessageId, string newMessageId, long? newTimestamp = null, CancellationToken ct = default)
+                => Task.FromResult(true);
+            public Task<HubPageResult<HubMessageDto>> ListMessagesAsync(string platform, string chatId, string? cursor, int limit, CancellationToken ct = default)
+                => Task.FromResult(new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>(), HasMore = false });
+            public Task<HubPageResult<HubMessageDto>> SearchMessagesAsync(string? platform, string? chatId, string query, string? cursor, int limit, CancellationToken ct = default)
+                => Task.FromResult(new HubPageResult<HubMessageDto> { Items = new List<HubMessageDto>(), HasMore = false });
+            public Task UpsertContactsAsync(string platform, IReadOnlyList<HubContactDto> contacts, CancellationToken ct = default) => Task.CompletedTask;
+            public Task<IReadOnlyList<HubContactDto>> ListContactsAsync(string? platform, CancellationToken ct = default)
+                => Task.FromResult<IReadOnlyList<HubContactDto>>(Array.Empty<HubContactDto>());
+            public Task UpsertGroupsAsync(string platform, IReadOnlyList<HubGroupDto> groups, CancellationToken ct = default) => Task.CompletedTask;
+            public Task<IReadOnlyList<HubGroupDto>> ListGroupsAsync(string? platform, CancellationToken ct = default)
+                => Task.FromResult<IReadOnlyList<HubGroupDto>>(Array.Empty<HubGroupDto>());
+            public Task SaveAdapterConfigAsync(AdapterConfigRecord config, CancellationToken ct = default) => Task.CompletedTask;
+            public Task<IReadOnlyList<AdapterConfigRecord>> GetAdapterConfigsAsync(CancellationToken ct = default)
+                => Task.FromResult<IReadOnlyList<AdapterConfigRecord>>(Array.Empty<AdapterConfigRecord>());
+            public Task<bool> DeleteAdapterConfigAsync(string platform, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<AdminAuthRecord?> GetAdminAuthAsync(CancellationToken ct = default) => Task.FromResult<AdminAuthRecord?>(null);
+            public Task SaveAdminAuthAsync(AdminAuthRecord auth, CancellationToken ct = default) => Task.CompletedTask;
+            public Task SavePasskeyAsync(PasskeyRecord passkey, CancellationToken ct = default) => Task.CompletedTask;
+            public Task<IReadOnlyList<PasskeyRecord>> ListPasskeysAsync(CancellationToken ct = default)
+                => Task.FromResult<IReadOnlyList<PasskeyRecord>>(Array.Empty<PasskeyRecord>());
+            public Task<bool> UpdatePasskeySignCountAsync(string credentialId, uint signCount, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<bool> DeletePasskeyAsync(string credentialId, CancellationToken ct = default) => Task.FromResult(true);
+        }
+
+        [Fact]
+        public async Task SendMessageAsync_WhenUseWebhookSendEnabled_PostsToWebhookAndSkipsOutbox()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-wh-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                const string webhookUrl = "https://example.powerplatform.com/workflows/abc/triggers/manual/paths/invoke?sig=secret";
+                using var handler = new CapturingHttpHandler(HttpStatusCode.Accepted);
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: null,
+                    useWebhookSend: true,
+                    sendWebhookUrl: webhookUrl,
+                    httpClient: httpClient);
+
+                var echo = await adapter.SendMessageAsync(
+                    "teams:19:chat-abc@unq.gbl.spaces",
+                    new List<HubSegmentDto> { new() { Type = "text", Text = "Hello webhook" } },
+                    clientMsgId: "cli-1");
+
+                Assert.Equal(1, handler.CallCount);
+                Assert.Equal(webhookUrl, handler.LastUri?.ToString());
+                Assert.Equal("application/json", handler.LastContentType);
+                Assert.NotNull(handler.LastBody);
+                var payload = JObject.Parse(handler.LastBody!);
+                Assert.Equal("19:chat-abc@unq.gbl.spaces", payload.Value<string>("chatId"));
+                Assert.Equal("cli-1", payload.Value<string>("clientMsgId"));
+                Assert.Equal("Hello webhook", payload.Value<string>("text"));
+                Assert.NotNull(payload["graphBody"]);
+                Assert.True(echo.IsOutgoing);
+                Assert.False(Directory.Exists(Path.Combine(tempDir, "outbox")));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task SendMessageAsync_WhenUseWebhookSendDisabled_WritesOutboxAndSkipsWebhook()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-ob-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                using var handler = new CapturingHttpHandler(HttpStatusCode.Accepted);
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: null,
+                    useWebhookSend: false,
+                    sendWebhookUrl: "https://example.powerplatform.com/invoke?sig=secret",
+                    httpClient: httpClient);
+
+                await adapter.SendMessageAsync(
+                    "teams:19:chat-xyz@thread.v2",
+                    new List<HubSegmentDto> { new() { Type = "text", Text = "Hello outbox" } },
+                    clientMsgId: "cli-2");
+
+                Assert.Equal(0, handler.CallCount);
+                string outboxDir = Path.Combine(tempDir, "outbox");
+                Assert.True(Directory.Exists(outboxDir));
+                var files = Directory.GetFiles(outboxDir, "*.json");
+                Assert.Single(files);
+                var payload = JObject.Parse(await File.ReadAllTextAsync(files[0], Encoding.UTF8));
+                Assert.Equal("19:chat-xyz@thread.v2", payload.Value<string>("chatId"));
+                Assert.Equal("Hello outbox", payload.Value<string>("text"));
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
+            }
+        }
+
+        [Fact]
+        public async Task SendMessageAsync_WhenWebhookReturnsError_ThrowsWithoutLeakingSignature()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-err-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                const string secretSig = "SUPER_SECRET_SIG_TOKEN";
+                using var handler = new CapturingHttpHandler(HttpStatusCode.BadGateway, "upstream failed");
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: null,
+                    useWebhookSend: true,
+                    sendWebhookUrl: $"https://example.powerplatform.com/invoke?sig={secretSig}",
+                    httpClient: httpClient);
+
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                    adapter.SendMessageAsync(
+                        "teams:19:chat-err@unq.gbl.spaces",
+                        new List<HubSegmentDto> { new() { Type = "text", Text = "fail" } }));
+
+                Assert.Contains("502", ex.Message);
+                Assert.DoesNotContain(secretSig, ex.Message);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true);
             }
         }
     }

@@ -60,7 +60,9 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly bool _useRclone;
         private readonly IHubRepository _repository;
         private readonly IHubMediaStore? _mediaStore;
-        private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
+        private readonly bool _useWebhookSend;
+        private readonly string? _sendWebhookUrl;
+        private readonly HttpClient _httpClient;
         private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _avatarModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _avatarUrls = new(StringComparer.OrdinalIgnoreCase);
@@ -72,12 +74,22 @@ namespace AnnaHub.Core.Adapters.Teams
         private CancellationTokenSource? _cts;
         private Task? _pollTask;
 
-        public TeamsHubAdapter(string bridgeRoot, bool useRclone, IHubRepository repository, IHubMediaStore? mediaStore = null)
+        public TeamsHubAdapter(
+            string bridgeRoot,
+            bool useRclone,
+            IHubRepository repository,
+            IHubMediaStore? mediaStore = null,
+            bool useWebhookSend = false,
+            string? sendWebhookUrl = null,
+            HttpClient? httpClient = null)
         {
             _bridgeRoot = bridgeRoot ?? throw new ArgumentNullException(nameof(bridgeRoot));
             _useRclone = useRclone;
             _repository = repository ?? throw new ArgumentNullException(nameof(repository));
             _mediaStore = mediaStore;
+            _useWebhookSend = useWebhookSend;
+            _sendWebhookUrl = string.IsNullOrWhiteSpace(sendWebhookUrl) ? null : sendWebhookUrl.Trim();
+            _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         }
 
         public string Platform => HubPlatforms.Teams;
@@ -164,10 +176,17 @@ namespace AnnaHub.Core.Adapters.Teams
                 ["createdAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
 
-            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            string fileName = $"msg_{nowMs}_{Guid.NewGuid().ToString("N").Substring(0, 6)}.json";
             string json = outboxItem.ToString(Formatting.None);
-            await WriteBridgeFileAsync("outbox", fileName, json, ct).ConfigureAwait(false);
+            if (_useWebhookSend && !string.IsNullOrEmpty(_sendWebhookUrl))
+            {
+                await SendViaWebhookAsync(json, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                string fileName = $"msg_{nowMs}_{Guid.NewGuid().ToString("N").Substring(0, 6)}.json";
+                await WriteBridgeFileAsync("outbox", fileName, json, ct).ConfigureAwait(false);
+            }
 
             var normalizedSegments = NormalizeOutgoingSegmentsForEcho(segments);
             return new HubMessageDto
@@ -1097,6 +1116,21 @@ namespace AnnaHub.Core.Adapters.Teams
                 }
             }
             return result;
+        }
+
+        private async Task SendViaWebhookAsync(string json, CancellationToken ct)
+        {
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            using var content = new StringContent(json, utf8NoBom, "application/json");
+            using var resp = await _httpClient.PostAsync(_sendWebhookUrl!, content, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string body = string.Empty;
+                try { body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false); } catch { }
+                string host = Uri.TryCreate(_sendWebhookUrl, UriKind.Absolute, out var uri) ? uri.Host : "webhook";
+                throw new InvalidOperationException(
+                    $"[Teams] webhook send failed ({host}): HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}{(string.IsNullOrWhiteSpace(body) ? string.Empty : " - " + body)}");
+            }
         }
 
         private async Task WriteBridgeFileAsync(string subDir, string fileName, string content, CancellationToken ct)

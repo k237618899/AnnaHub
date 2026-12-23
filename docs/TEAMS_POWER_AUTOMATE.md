@@ -18,8 +18,11 @@
    │  │         └─ GET /v1.0/me/chats/{id}/messages?$top=15
    │  │               └─ 寫入 OneDrive /AnnaTeamsBridge/msgs/{sanitizedId}.json
    │  │
-   │  └─ Flow 2 (当创建文件时 /AnnaTeamsBridge/outbox)
-   │      ├─ 分析 JSON (json(...) 轉物件)
+   │  ├─ Flow 2A (預設 / 当创建文件时 /AnnaTeamsBridge/outbox)
+   │  │   ├─ 分析 JSON (json(...) 轉物件)
+   │  │   └─ POST /v1.0/me/chats/{chatId}/messages  (Body = graphBody)
+   │  │
+   │  └─ Flow 2B (選配加速 / 当收到 Teams Webhook 请求时)
    │      └─ POST /v1.0/me/chats/{chatId}/messages  (Body = graphBody)
    │
 [個人 OneDrive: /AnnaTeamsBridge] ◀── rclone ──▶ [AnnaHub TeamsHubAdapter] ◀── /ws ──▶ [Web / UWP / WP / Android]
@@ -106,6 +109,79 @@
    - **高级参数 → 正文（Body）**：填入分析 JSON 輸出的動態內容 **`graphBody`**
    - **高级参数 → Content-Type**：`application/json`
 4. **（選配）OneDrive → 删除文件**：發送成功後刪除觸發檔案（`Id`），保持 `outbox` 資料夾整潔。
+
+### （選配）Flow 2B：建立 Webhook 加速發送流（免 OneDrive 輪詢延遲）
+
+若希望將發送延遲從 1–2 分鐘縮短至 **1–3 秒**，可在保留 Flow 1（OneDrive / `rclone` 收訊息）的同時，改用免費的 **`当收到 Teams Webhook 请求时`** 觸發器建立發送流：
+
+#### 1. 在 Teams 取得免費 Webhook URL（免 IT 審批）
+
+1. 打開 Teams 桌面版或網頁版，在任意群聊或 1:1 聊天右側點 **`...` → 工作流（Workflows）**。
+2. 在搜尋框輸入英文 **`webhook`**（勿搜尋中文，避免部分租戶翻譯關鍵字對不上）。
+3. 選擇 **`Send webhook alerts from anyone to a conversation`**。
+   - **務必選帶 `from anyone` 的模板**：這樣 AnnaHub 可直接透過 `HTTP POST` 觸發，無需額外帳號鑑權。
+4. 先隨便選一個聊天對象（下一步會改成動態 `chatId`），點擊 **`Save`** 建立完成。
+5. 複製並暫存彈出的 HTTPS URL（含 `sig=...` 密鑰）。
+
+> **安全提示**：URL 中的 `sig=...` 等同於發送密鑰，切勿提交到公開 Git 倉庫或貼到群組。若外洩，在 Power Automate 中關閉或刪除重建該流即可立即失效。
+
+#### 2. 在 Power Automate 改造為 AnnaHub 通用發送流
+
+1. 瀏覽器打開 `make.powerautomate.com`，用公司 Teams 帳號登入。
+2. 進入左側 **`我的流（My flows）`** → 找到剛建立的流 → 點擊 **`編輯（Edit）`**。
+3. **保留最上方 2 個節點**（`当收到 Teams Webhook 请求时` 與 `Do Not Remove FlowIL`），**刪除其餘預設節點**（從下往上刪：`Condition` → `MessageTitle` → `NormalizedMessage` → `PayloadType`）。
+   - **切勿刪除第 1 個觸發器**，否則自建 HTTP 觸發器可能被要求 Power Automate Premium 授權。
+4. 在 `Do Not Remove FlowIL` 下方點 **`+` → 添加操作**，搜尋 `Teams`，新增 **`发送 Microsoft Graph HTTP 请求（Send a Microsoft Graph HTTP request）`**：
+   - **URI**：
+     ```text
+     https://graph.microsoft.com/v1.0/me/chats/@{triggerBody()?['chatId']}/messages
+     ```
+   - **方法（Method）**：`POST`
+   - **高级参数 → 正文（Body）**：點右側 **`fx`（插入表達式）**，填入：
+     ```text
+     triggerBody()?['graphBody']
+     ```
+   - **高级参数 → Content-Type**：`application/json`
+5. 點擊右上角 **`保存（Save）`**。
+
+> **常見錯誤排查**：切勿在此流中使用 **`创建聊天（Create a chat）`** 並讀取 `triggerBody()?['to']`。AnnaHub 外發的 JSON 結構如下（不含 `to` 欄位），誤用會導致 `item/members: null` 並報錯 `'user@odata.bind' field is missing in the request`：
+> ```json
+> {
+>   "chatId": "19:xxx@unq.gbl.spaces",
+>   "clientMsgId": "teams:outbox:...",
+>   "text": "純文字內容",
+>   "graphBody": { "body": { "contentType": "html", "content": "..." } },
+>   "createdAt": 1766480400000
+> }
+> ```
+
+#### 3. 在 AnnaHub `/setup/` 啟用 Webhook 加速
+
+1. 進入 AnnaHub 管理後台 **`/setup/`** → 點擊 **Teams** → **Edit**。
+2. 將 **`Send Mode`** 開關切換為 **`Webhook (Fast)`**（關閉則回退至原本的 `outbox/` 模式）。
+3. 在 **`Send Webhook URL`** 欄位貼上剛取得的 HTTPS URL（後端會透過 `SecretBox` 加密存入 PostgreSQL）。
+4. 點擊 **`Save & Start`** 立即生效。
+
+#### 4. （選配）PowerShell 快速驗證
+
+將 `chatId` 換成自己與某位聯絡人或測試群的真實 ID 後執行（HTTP `202 Accepted` 表示已成功觸發）：
+
+```powershell
+$url = "你的_WEBHOOK_HTTPS_URL"
+$body = @{
+    chatId      = "19:你的測試對話ID@unq.gbl.spaces"
+    clientMsgId = "test-001"
+    text        = "Webhook 測試成功"
+    graphBody   = @{
+        body = @{
+            contentType = "html"
+            content     = "Webhook 測試成功"
+        }
+    }
+} | ConvertTo-Json -Depth 5 -Compress
+
+Invoke-RestMethod -Uri $url -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
+```
 
 ---
 

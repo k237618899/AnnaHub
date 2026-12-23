@@ -489,6 +489,19 @@
               <input id="teamsBridgeDir" type="text" placeholder="/opt/teams-bridge/data" oninput="syncFormToJson()" />
               <div class="field-hint">Folder containing chats.json, msgs/, and outbox/.</div>
             </div>
+            <div>
+              <label class="field-label" for="teamsUseWebhookSend">Send Mode</label>
+              <label class="switch-wrap" style="height:40px;">
+                <input id="teamsUseWebhookSend" type="checkbox" onchange="updateTeamsSendModeUi(); syncFormToJson();" />
+                <span id="teamsSendModeLabel">Use Outbox (Default)</span>
+              </label>
+              <div class="field-hint">Toggle ON to send via Power Automate Webhook (fast). Receiving still uses OneDrive/rclone.</div>
+            </div>
+            <div id="teamsWebhookWrap" class="hidden">
+              <label class="field-label" for="teamsSendWebhookUrl">Send Webhook URL</label>
+              <input id="teamsSendWebhookUrl" type="password" placeholder="https://...powerplatform.com/...&sig=..." oninput="syncFormToJson()" />
+              <div class="field-hint">Stored encrypted. Receives JSON { chatId, clientMsgId, text, graphBody }.</div>
+            </div>
           </div>
         </div>
 
@@ -642,6 +655,12 @@
       document.getElementById('teamsDirWrap').classList.toggle('hidden', mode !== 'local');
     }
 
+    function updateTeamsSendModeUi() {
+      const useWebhook = document.getElementById('teamsUseWebhookSend').checked;
+      document.getElementById('teamsWebhookWrap').classList.toggle('hidden', !useWebhook);
+      document.getElementById('teamsSendModeLabel').textContent = useWebhook ? 'Webhook (Fast)' : 'Use Outbox (Default)';
+    }
+
     function selectPlatform(platform) {
       currentPlatform = platform;
       manualJsonDirty = false;
@@ -667,16 +686,22 @@
       }
       if (currentPlatform === 'teams') {
         const mode = document.getElementById('teamsMode').value;
-        if (mode === 'rclone') {
-          return {
-            useRclone: true,
-            rcloneRemote: document.getElementById('teamsRcloneRemote').value.trim() || 'onedrive:AnnaTeamsBridge'
-          };
+        const useWebhookSend = document.getElementById('teamsUseWebhookSend').checked;
+        const sendWebhookUrl = document.getElementById('teamsSendWebhookUrl').value.trim();
+        const cfg = mode === 'rclone'
+          ? {
+              useRclone: true,
+              rcloneRemote: document.getElementById('teamsRcloneRemote').value.trim() || 'onedrive:AnnaTeamsBridge'
+            }
+          : {
+              useRclone: false,
+              bridgeDir: document.getElementById('teamsBridgeDir').value.trim() || '/opt/teams-bridge/data'
+            };
+        cfg.useWebhookSend = useWebhookSend;
+        if (sendWebhookUrl) {
+          cfg.sendWebhookUrl = sendWebhookUrl;
         }
-        return {
-          useRclone: false,
-          bridgeDir: document.getElementById('teamsBridgeDir').value.trim() || '/opt/teams-bridge/data'
-        };
+        return cfg;
       }
       if (currentPlatform === 'whatsapp') {
         return {
@@ -713,7 +738,10 @@
         document.getElementById('teamsMode').value = useRclone ? 'rclone' : 'local';
         document.getElementById('teamsRcloneRemote').value = cfg.rcloneRemote || '';
         document.getElementById('teamsBridgeDir').value = cfg.bridgeDir || '';
+        document.getElementById('teamsUseWebhookSend').checked = !!cfg.useWebhookSend;
+        document.getElementById('teamsSendWebhookUrl').value = cfg.sendWebhookUrl || '';
         updateTeamsModeUi();
+        updateTeamsSendModeUi();
       } else if (platform === 'whatsapp') {
         document.getElementById('waSidecarUrl').value = cfg.sidecarUrl || '';
         document.getElementById('waSessionDir').value = cfg.sessionDir || '';
