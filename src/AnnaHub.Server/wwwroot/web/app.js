@@ -1044,7 +1044,12 @@
     if (msg && msg.message_id) row.dataset.msgId = String(msg.message_id);
     row.className = 'msg-row' + (msg.is_outgoing ? ' out' : '');
 
-    const avatarSrc = msg.sender_avatar_url || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : '');
+    const activeChat = state.chats.get(msg.chat_id || state.activeChatId);
+    const peerAvatarFallback = activeChat && !window.AnnaHubClient.isGroupLike(activeChat.chat_type, activeChat.chat_id)
+      ? activeChat.avatar_url
+      : '';
+    const avatarSrc = msg.sender_avatar_url
+      || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : peerAvatarFallback);
     row.appendChild(createAvatarElement(avatarSrc, msg.sender_name || msg.sender_id, 'msg-avatar'));
 
     const wrap = document.createElement('div');
