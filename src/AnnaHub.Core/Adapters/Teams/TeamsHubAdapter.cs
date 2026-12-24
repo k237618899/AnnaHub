@@ -744,9 +744,9 @@ namespace AnnaHub.Core.Adapters.Teams
                         {
                             segments.AddRange(imageSegments);
                         }
-                        if (segments.Count == 0)
+                        if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
                         {
-                            segments.Add(new HubSegmentDto { Type = "text", Text = "[Empty]" });
+                            continue;
                         }
                         long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
 
@@ -1007,6 +1007,29 @@ namespace AnnaHub.Core.Adapters.Teams
             return updated;
         }
 
+        private static bool ShouldSkipTeamsSystemMessage(JObject mo, string bodyHtml, List<HubSegmentDto> segments)
+        {
+            if (segments == null || segments.Count == 0) return true;
+            var msgType = mo["messageType"]?.ToString() ?? string.Empty;
+            var hasEventDetail = mo["eventDetail"] != null && mo["eventDetail"]!.Type != JTokenType.Null;
+            var hasSystemTag = !string.IsNullOrEmpty(bodyHtml) &&
+                bodyHtml.IndexOf("<systemEventMessage", StringComparison.OrdinalIgnoreCase) >= 0;
+            var isNonMessageType = !string.IsNullOrEmpty(msgType) &&
+                !string.Equals(msgType, "message", StringComparison.OrdinalIgnoreCase);
+
+            if (hasSystemTag || hasEventDetail || isNonMessageType)
+            {
+                foreach (var seg in segments)
+                {
+                    if (!string.Equals(seg.Type, "text", StringComparison.OrdinalIgnoreCase)) return false;
+                    var t = (seg.Text ?? string.Empty).Trim();
+                    if (!string.IsNullOrEmpty(t) && !string.Equals(t, "[Empty]", StringComparison.OrdinalIgnoreCase)) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+
         private static JObject? ExtractUserObject(JObject? msg)
         {
             var from = msg?["from"] as JObject;
@@ -1235,7 +1258,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             }
                             if (!string.IsNullOrWhiteSpace(text)) segments.Add(new HubSegmentDto { Type = "text", Text = text });
                             if (imageSegments.Count > 0) segments.AddRange(imageSegments);
-                            if (segments.Count == 0) segments.Add(new HubSegmentDto { Type = "text", Text = "[Empty]" });
+                            if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments)) continue;
                             long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
 
                             var dto = new HubMessageDto
