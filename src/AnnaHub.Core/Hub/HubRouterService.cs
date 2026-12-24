@@ -666,12 +666,21 @@ namespace AnnaHub.Core.Hub
                                 msg.Timestamp,
                                 ct).ConfigureAwait(false);
 
+                            var payload = JToken.FromObject(msg);
+                            if (!string.IsNullOrEmpty(pending.OptimisticMessageId))
+                            {
+                                payload["replaced_message_id"] = pending.OptimisticMessageId;
+                            }
+                            if (!string.IsNullOrEmpty(pending.ClientMsgId))
+                            {
+                                payload["client_msg_id"] = pending.ClientMsgId;
+                            }
                             await BroadcastEventAsync(new HubEvent
                             {
                                 Event = "message.created",
                                 Platform = e.Platform,
                                 Timestamp = ts,
-                                Data = JToken.FromObject(msg)
+                                Data = payload
                             }, ct).ConfigureAwait(false);
                             return;
                         }

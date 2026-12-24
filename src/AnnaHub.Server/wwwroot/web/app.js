@@ -1439,11 +1439,37 @@
     if (!data) return;
 
     if (name === 'message.created' && data.chat_id) {
+      const replaceIds = [data.replaced_message_id, data.client_msg_id].filter((v) => !!v && v !== data.message_id);
+      let replacedOldId = null;
+      if (replaceIds.length > 0) {
+        const list = state.messages.get(data.chat_id) || [];
+        const idx = list.findIndex((m) => m && replaceIds.includes(m.message_id));
+        if (idx >= 0) {
+          replacedOldId = list[idx].message_id;
+          list.splice(idx, 1);
+          state.messages.set(data.chat_id, list);
+        }
+      }
       mergeMessages(data.chat_id, [data]);
       updateChatFromMessage(data, true);
       if (state.activeChatId === data.chat_id) {
-        const shouldScroll = !!data.is_outgoing || state.stickToBottom || isMessagesNearBottom();
-        appendOrUpdateMessageRow(data, shouldScroll);
+        if (replacedOldId && state.renderedChatId === state.activeChatId) {
+          const oldNode = Array.from(el.messagesScroll.children).find((n) => n.dataset && n.dataset.msgId === String(replacedOldId));
+          const dupNode = data.message_id
+            ? Array.from(el.messagesScroll.children).find((n) => n.dataset && n.dataset.msgId === String(data.message_id))
+            : null;
+          if (oldNode && dupNode && oldNode !== dupNode) {
+            oldNode.remove();
+            dupNode.replaceWith(buildMessageRow(data));
+          } else if (oldNode) {
+            oldNode.replaceWith(buildMessageRow(data));
+          } else {
+            appendOrUpdateMessageRow(data, false);
+          }
+        } else {
+          const shouldScroll = !!data.is_outgoing || state.stickToBottom || isMessagesNearBottom();
+          appendOrUpdateMessageRow(data, shouldScroll);
+        }
       }
       scheduleRenderSidebar();
       return;
