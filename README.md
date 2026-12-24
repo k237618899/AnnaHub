@@ -11,10 +11,10 @@
 | 平台 | 整合方式 | 狀態 | 特色 |
 |---|---|---|---|
 | **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新、`base64://` 本機媒體外發 |
-| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive `rclone` 橋接（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)；支援 `--disable-http2`、UTF-8 BOM 自動剝離、無 BOM 寫出、140+ QQ 表情轉 Emoji、圖片 Base64 內嵌、去重防誤報） |
+| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive（`abraunegg/onedrive` Docker 容器或 `rclone`）橋接，附 5 條可匯入去識別化模板（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)）；支援 Webhook 1–3 秒加速發送、即時觸發收訊、`hostedContents/$value` 內嵌圖片、`Office 365 Users` 頭像同步、Adaptive/Hero Card 文字提取、140+ QQ 表情轉 Emoji 與去重防誤報 |
 | **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、外發與上傳端點 `X-Adapter-Token` 驗證（跨源重定向剝離） |
 | **Telegram** | 內建 `TelegramHubAdapter`（`WTelegramClient` + `QRCoder`） | ✅ 已可用 | `/setup` 網頁即時 **QR 掃碼登入 + 2FA 密碼互動驗證**（可選手機驗證碼模式）、**重啟免重掃自動續期**（`Users_GetUsers(InputUser.Self)`）、聊天室與發言者背景頭像同步（永久區免淘汰）、`-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯／已讀回執、`FetchMessageAsync` 舊圖回源重抓、**影片按需下載並轉碼 540p**、圖片壓縮 `1024px`、Unix `0700`/`0600` session 權限與日誌機敏值遮罩 |
-| **Web PWA（`/web/`）** | 內建靜態託管 | ✅ 已可用 | 響應式雙欄／行動版 UI、支援 **AnnaHub 多平台聚合**與 **OneBot 11 直連 WS**、keyed DOM 局部更新、可拖曳列表欄寬、可摺疊好友分組、區隔平台徽章顏色、4 條併發限流與自動重試、iOS standalone PWA 適配 |
+| **Web PWA（`/web/`）** | 內建靜態託管 | ✅ 已可用 | 響應式雙欄／行動版 UI、支援 **AnnaHub 多平台聚合**與 **OneBot 11 直連 WS**、**VAPID Web Push 推播（含群組靜音同步）**、樂觀發送、`Ctrl+V` 貼圖上傳、keyed DOM 局部更新、可拖曳列表欄寬、可摺疊好友分組、區隔平台徽章顏色、4 條併發限流與自動重試、iOS standalone PWA 適配 |
 | **LINE** | Sidecar（低優先級評估） | 🧪 已完成 Spike | 評估結論：`evex-dev/linejs` / `softnetics/line-rs` 活躍但非官方方案有封號風險；Chrome Extension 預計 2027-01-26 停用（影響 `beeper/line`）；WeChat 暫不實作 |
 
 ---
@@ -30,7 +30,8 @@
   - 內建 per-hash 鎖與 `.tmp` 原子寫入，上游 `400/403/404/410`（如 QQ `rkey` 過期）時支援依 `chat_id`/`msg_id`/`file_id` 自動刷新重試；`CachedFileExists` 防止回傳已淘汰的死連結。
   - 內建 TTL（預設 72 小時）與容量上限 LRU 清理（預設 **1536 MB**），自動跳過 dotfiles 與永久頭像（`avatar_*` 前綴豁免 TTL／LRU 淘汰，保護聊天室與發言者頭像）。
 - **Web 管理後台（`/setup`）**：
-  - 預設限制內網存取（`ADMIN_ALLOW_LAN_ONLY=true`），支援管理員密碼登入與 WebAuthn Passkey。
+  - 預設限制內網存取（`ADMIN_ALLOW_LAN_ONLY=true`），支援管理員密碼登入與 **WebAuthn Passkey**（自動依 `Origin` / `X-Forwarded-Proto` / `X-Forwarded-Host` 推導 `rpId` 與 `Origins`，相容 Lucky 等反向代理）。
+  - 支援 **OneDrive Docker (`abraunegg/onedrive`)** 網頁內 OAuth 授權流程與 Teams Webhook 加速模式切換。
   - 動態管理 QQ / Teams / WhatsApp / Telegram 帳號、即時狀態徽章、PNG/JPEG/GIF/WebP QR 掃碼、Telegram 2FA 互動輸入與自動輪詢（嚴格 DOM 建立與 `platform` 名稱白名單防 XSS）。
 
 ---

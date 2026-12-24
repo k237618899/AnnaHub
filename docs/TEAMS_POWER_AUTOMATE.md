@@ -2,7 +2,23 @@
 
 免 IT 管理員 Entra App 審批、免 Power Automate Premium 授權、且**零郵件污染**的企業 M365 Teams 雙向橋接設定。
 
-透過 Power Automate 標準免費連接器（`Microsoft Teams - 发送 Microsoft Graph HTTP 请求` + 個人版 `OneDrive`）作為雲端中繼，再由 AnnaHub 內建的 `TeamsHubAdapter` 透過 `rclone` 讀寫同步，即可在 **Web / UWP / Windows Phone / Android 翻蓋機** 統一收發公司 Teams 訊息。
+透過 Power Automate 標準免費連接器（`Microsoft Teams - 发送 Microsoft Graph HTTP 请求` + `Office 365 Users` + 個人版 `OneDrive`）作為雲端中繼，再由 AnnaHub 內建的 `TeamsHubAdapter` 透過 `rclone` 或 `abraunegg/onedrive` Docker 容器同步，即可在 **Web / UWP / Windows Phone / Android 翻蓋機** 統一收發公司 Teams 訊息。
+
+---
+
+## 直接匯入模板（已去識別化）
+
+倉庫已內附 5 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
+
+| 用途 | 模板檔案 | 建議設定／注意事項 |
+|---|---|---|
+| **即時抓取訊息**（事件驅動） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | 使用 `在添加新的聊天消息时` 觸發；`应用到每一个` 已設並行度 `1` |
+| **定時抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；模板已補齊兩層 `Foreach` **並行度 = `1`** 防止變數競爭 |
+| **同步聯絡人頭像** | [power-automate/teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip) | 使用 `Office 365 Users → 获取用户照片 (V2)`（Teams 連接器不開放 `/users/{id}/photo/$value`），建議每 12–24 小時跑一次 |
+| **Webhook 加速發送**（推薦） | [power-automate/teams-send-webhook.zip](power-automate/teams-send-webhook.zip) | 匯入後保留 `manual` + `Do_Not_Remove_FlowIL` 觸發器，將產生的 HTTPS URL 貼回 `/setup/` 並切換 `Send Mode: Webhook (Fast)` |
+| **OneDrive Outbox 發送**（備用） | [power-automate/teams-send-onedrive.zip](power-automate/teams-send-onedrive.zip) | 匯入後**務必重新選擇**自己的 `/AnnaTeamsBridge/outbox` 資料夾 |
+
+> **安全提醒**：`teams-send-webhook.zip` 匯入並儲存後產生的 URL 含有 `sig=...` 密鑰，切勿貼到公開群組或提交至 Git。
 
 ---
 
@@ -72,10 +88,10 @@
 ### （選配）同步 Teams 聯絡人頭像（`avatars/`）
 
 `TeamsHubAdapter` 已支援自動讀取 `/AnnaTeamsBridge/avatars/` 內的使用者頭像並存入永久頭像區（`avatar_*`）：
-1. 在 Flow 1（或另一條低頻率例如每 6–24 小時的 `计划` 流）對已知聯絡人 AAD `userId` 呼叫：
-   - **URI**：`https://graph.microsoft.com/v1.0/users/{userId}/photo/$value`
-   - **方法**：`GET`
-2. 將回傳內容直接存為 `/AnnaTeamsBridge/avatars/{userId}.jpg`（或 JSON `{ "contentType": "image/jpeg", "contentBytes": "..." }` 存成 `{userId}.json`）。
+1. 建立一條低頻率（例如每 12–24 小時）的 `计划` 流，或直接匯入 [teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip)。
+2. 呼叫 `GET https://graph.microsoft.com/v1.0/me/chats?$expand=members&$top=50`，以陣列變數 `seenUsers` 去重。
+3. 使用 **`Office 365 Users → 获取用户照片 (V2)`** 取得頭像（註：Teams 連接器的 Graph HTTP 動作會拒絕 `/users/{id}/photo/$value` 並回傳 `400 BadRequest`）。
+4. 將回傳內容存為 `/AnnaTeamsBridge/avatars/{userId}.jpg`（`创建文件` 的 Run After 僅勾選「成功」），並在下方加一個 **`编辑 (Compose)`**（Run After 勾選全部 4 種狀態）以免無頭像帳號中斷迴圈。
 
 > 若尚未設定 `avatars/` 同步，Web 版會自動使用依名稱雜湊產生的彩色圓形首字母頭像。
 

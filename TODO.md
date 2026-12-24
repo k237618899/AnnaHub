@@ -1,5 +1,19 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.5.0` — 2026-12-24)
+
+- [x] **Web Push（VAPID）推播通知與群組靜音**：
+  - [x] 整合 `WebPush 1.0.12`、`WebPushService`、`WebPushEndpoints` 與 `hub_push_subscriptions` 資料表，支援自動產生並持久化 VAPID 金鑰（`/app/media-cache/.vapid-keys.json`）。
+  - [x] `sw.js`（`annanext-web-v15`）支援背景 `push` 通知與 `notificationclick` 跳轉；`app.js` 自動訂閱並同步 `mute_groups` 偏好（`POST /web/api/push/preferences`，修正 `System.Text.Json` `snake_case` 綁定問題）與靜音圖示 `🔇`。
+- [x] **Microsoft Teams 完整強化與模板打包**：
+  - [x] 支援 Power Automate **Webhook 加速發送**（`Send Mode: Webhook (Fast)`，延遲降至 1–3 秒）。
+  - [x] 支援 **`abraunegg/onedrive` Docker Profile** 與 `/setup/` 網頁內一鍵 OAuth 授權。
+  - [x] 支援輕量 **8 秒 `inbox/` 快速收訊輪詢**、Adaptive/Hero Card 文字提取（修復 Jira `[Empty]`）、`from.application` bot 發言者名稱、`hostedContents` 內嵌圖片（同時解析 `contentBytes`/`$content` 並透過 `seenKey + ":img"` 回補）、`ExtractPeerAadId` 修復 1:1 錯誤本人頭像、`avatars/` 永久頭像同步與 `replaced_message_id` 去重防重複氣泡。
+  - [x] 新增 5 條已去識別化、可直接匯入的 Power Automate 模板至 [docs/power-automate/](docs/power-automate/)（並將 `Teams自動抓取` 兩層 `Foreach` 設為並行度 `1` 防變數競爭）。
+- [x] **Web PWA 體驗與反代相容性**：
+  - [x] `AdminAuthService.CreateFido2()` 自動依 `Origin`／`X-Forwarded-*` 標頭推導 WebAuthn `rpId` 與 `Origins`，修復反向代理下無法註冊 Passkey 的問題。
+  - [x] `/web/` 支援樂觀發送、`Ctrl+V` 貼圖上傳、收藏表情「載入更多」保留捲動位置、確定性彩色首字母頭像，以及舊 1:1 訊息頭像回退至聊天對象頭像。
+
 ## 已完成里程碑 (`v0.4.0` — 2026-12-23)
 
 - [x] **內建響應式 `/web/` PWA 客戶端**：
