@@ -1050,8 +1050,17 @@
     const peerAvatarFallback = activeChat && !window.AnnaHubClient.isGroupLike(activeChat.chat_type, activeChat.chat_id)
       ? activeChat.avatar_url
       : '';
-    const avatarSrc = msg.sender_avatar_url
-      || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : peerAvatarFallback);
+    const isTeamsOut = !!msg.is_outgoing && (
+      ((msg.platform || '').toLowerCase() === 'teams') ||
+      String(msg.chat_id || state.activeChatId || '').toLowerCase().startsWith('teams:')
+    );
+    const qqPlat = isTeamsOut
+      ? (state.platforms.find((p) => p && (p.platform || '').toLowerCase() === 'qq' && p.connected)
+        || state.platforms.find((p) => p && (p.platform || '').toLowerCase() === 'qq'))
+      : null;
+    const avatarSrc = isTeamsOut
+      ? (resolveSelfAvatarUrl(qqPlat) || resolveSelfAvatarUrl(getPrimaryPlatform()) || msg.sender_avatar_url)
+      : (msg.sender_avatar_url || (msg.is_outgoing ? resolveSelfAvatarUrl(getPrimaryPlatform()) : peerAvatarFallback));
     row.appendChild(createAvatarElement(avatarSrc, msg.sender_name || msg.sender_id, 'msg-avatar'));
 
     const wrap = document.createElement('div');
@@ -1833,21 +1842,23 @@
     };
     const pushUnique = (f) => {
       if (!isImageFile(f)) return;
-      const key = `${f.name || ''}|${f.size || 0}|${f.type || ''}|${f.lastModified || 0}`;
+      const key = `${f.name || ''}|${f.size || 0}|${f.type || ''}`;
       if (seen.has(key)) return;
       seen.add(key);
       imageFiles.push(f);
     };
-    if (e.clipboardData.items) {
+    // Prefer clipboardData.files; only fall back to clipboardData.items when files has no images.
+    // Reading both can yield the same screenshot twice with lastModified differing by 1ms.
+    if (e.clipboardData.files && e.clipboardData.files.length > 0) {
+      for (const f of e.clipboardData.files) {
+        pushUnique(f);
+      }
+    }
+    if (imageFiles.length === 0 && e.clipboardData.items) {
       for (const item of e.clipboardData.items) {
         if (item.kind === 'file') {
           pushUnique(item.getAsFile());
         }
-      }
-    }
-    if (e.clipboardData.files) {
-      for (const f of e.clipboardData.files) {
-        pushUnique(f);
       }
     }
     if (imageFiles.length === 0) return;
