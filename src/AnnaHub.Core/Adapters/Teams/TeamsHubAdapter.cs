@@ -490,6 +490,63 @@ namespace AnnaHub.Core.Adapters.Teams
             return body;
         }
 
+        private static bool IsTeamsSupportedImageMime(string mime)
+        {
+            return string.Equals(mime, "image/png", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(mime, "image/jpeg", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(mime, "image/gif", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static async Task<(byte[] Data, string Mime)> NormalizeTeamsImageAsync(byte[] data, string mime, CancellationToken ct)
+        {
+            if (data == null || data.Length == 0) return (data ?? Array.Empty<byte>(), "image/png");
+            if (IsTeamsSupportedImageMime(mime) && !(data.Length >= 2 && data[0] == (byte)'B' && data[1] == (byte)'M'))
+            {
+                return (data, mime);
+            }
+
+            // Teams Graph API rejects BMP/WebP hostedContents; convert to PNG via ffmpeg.
+            var tmpIn = Path.Combine(Path.GetTempPath(), $"anna_tms_in_{Guid.NewGuid():N}");
+            var tmpOut = Path.Combine(Path.GetTempPath(), $"anna_tms_out_{Guid.NewGuid():N}.png");
+            try
+            {
+                await File.WriteAllBytesAsync(tmpIn, data, ct).ConfigureAwait(false);
+                var psi = new ProcessStartInfo("ffmpeg")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+                psi.ArgumentList.Add("-y");
+                psi.ArgumentList.Add("-i");
+                psi.ArgumentList.Add(tmpIn);
+                psi.ArgumentList.Add("-frames:v");
+                psi.ArgumentList.Add("1");
+                psi.ArgumentList.Add(tmpOut);
+                using var proc = Process.Start(psi);
+                if (proc != null)
+                {
+                    await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+                    if (proc.ExitCode == 0 && File.Exists(tmpOut))
+                    {
+                        var pngBytes = await File.ReadAllBytesAsync(tmpOut, ct).ConfigureAwait(false);
+                        if (pngBytes.Length > 0) return (pngBytes, "image/png");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Teams] image normalize to PNG failed: {ex.Message}");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpIn)) File.Delete(tmpIn); } catch { }
+                try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+            }
+            return (data, IsTeamsSupportedImageMime(mime) ? mime : "image/png");
+        }
+
         private async Task<JObject> BuildGraphBodyAsync(IReadOnlyList<HubSegmentDto> segments, CancellationToken ct)
         {
             var resolved = new List<HubSegmentDto>(segments.Count);
@@ -500,11 +557,12 @@ namespace AnnaHub.Core.Adapters.Teams
                     var resolution = await LocalOutgoingMediaResolver.ResolveAsync(seg, _mediaStore, ct: ct).ConfigureAwait(false);
                     if (resolution.Kind is OutgoingMediaKind.LocalBytes or OutgoingMediaKind.Base64Bytes && resolution.Media != null)
                     {
+                        var (imgBytes, imgMime) = await NormalizeTeamsImageAsync(resolution.Media.Data, resolution.Media.MimeType ?? seg.MimeType ?? "image/png", ct).ConfigureAwait(false);
                         resolved.Add(new HubSegmentDto
                         {
                             Type = "image",
-                            Url = Convert.ToBase64String(resolution.Media.Data),
-                            MimeType = !string.IsNullOrWhiteSpace(resolution.Media.MimeType) ? resolution.Media.MimeType : (seg.MimeType ?? "image/png")
+                            Url = Convert.ToBase64String(imgBytes),
+                            MimeType = imgMime
                         });
                         continue;
                     }
@@ -518,11 +576,12 @@ namespace AnnaHub.Core.Adapters.Teams
                             {
                                 byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
                                 string mime = resp.Content.Headers.ContentType?.MediaType ?? seg.MimeType ?? "image/png";
+                                var (imgBytes, imgMime) = await NormalizeTeamsImageAsync(bytes, mime, ct).ConfigureAwait(false);
                                 resolved.Add(new HubSegmentDto
                                 {
                                     Type = "image",
-                                    Url = Convert.ToBase64String(bytes),
-                                    MimeType = mime
+                                    Url = Convert.ToBase64String(imgBytes),
+                                    MimeType = imgMime
                                 });
                                 continue;
                             }
