@@ -8,10 +8,11 @@
 
 ## 直接匯入模板（已去識別化）
 
-倉庫已內附 5 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
+倉庫已內附 6 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
 
 | 用途 | 模板檔案 | 建議設定／注意事項 |
 |---|---|---|
+| **即時抓取單條訊息＋圖片**（`inbox/` 極速推薦） | [power-automate/teams-fetch-inbox-realtime.zip](power-automate/teams-fetch-inbox-realtime.zip) | 僅拉取新增的單條訊息與本條 `hostedContents` 圖片寫入 `/AnnaTeamsBridge/inbox/`（純文字僅 ~1 KB，讀完自動刪），大幅降低延遲 |
 | **即時抓取訊息**（事件驅動） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | 使用 `在添加新的聊天消息时` 觸發；`应用到每一个` 已設並行度 `1` |
 | **定時抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；模板已補齊兩層 `Foreach` **並行度 = `1`** 防止變數競爭 |
 | **同步聯絡人頭像** | [power-automate/teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip) | 使用 `Office 365 Users → 获取用户照片 (V2)`（Teams 連接器不開放 `/users/{id}/photo/$value`），建議每 12–24 小時跑一次 |
