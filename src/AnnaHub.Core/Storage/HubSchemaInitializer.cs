@@ -114,9 +114,12 @@ namespace AnnaHub.Core.Storage
                 p256dh TEXT NOT NULL,
                 auth TEXT NOT NULL,
                 user_agent TEXT NOT NULL DEFAULT '',
+                mute_groups BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at_ms BIGINT NOT NULL DEFAULT 0,
                 updated_at_ms BIGINT NOT NULL DEFAULT 0
             );
+
+            ALTER TABLE hub_push_subscriptions ADD COLUMN IF NOT EXISTS mute_groups BOOLEAN NOT NULL DEFAULT FALSE;
             """;
 
         public static async Task InitializeAsync(NpgsqlDataSource dataSource, CancellationToken ct = default)

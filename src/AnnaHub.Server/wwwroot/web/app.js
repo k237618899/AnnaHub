@@ -1894,7 +1894,27 @@
   el.settingMuteGroups.addEventListener('change', () => {
     state.prefs.muteGroups = el.settingMuteGroups.checked;
     savePrefs();
+    syncWebPushPreferences().catch(() => {});
   });
+
+  async function syncWebPushPreferences() {
+    if (activeProtocol !== 'annahub') return;
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+    const token = client.token || '';
+    if (!token) return;
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) return;
+    const base = client.origin || window.location.origin;
+    await fetch(base + '/web/api/push/preferences?access_token=' + encodeURIComponent(token), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: sub.endpoint,
+        mute_groups: !!state.prefs.muteGroups
+      })
+    });
+  }
 
   el.settingNotifications.addEventListener('change', () => {
     state.prefs.notifications = el.settingNotifications.checked;
@@ -1948,7 +1968,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           endpoint: subJson.endpoint,
-          keys: subJson.keys
+          keys: subJson.keys,
+          mute_groups: !!state.prefs.muteGroups
         })
       });
       if (!saveResp.ok) {

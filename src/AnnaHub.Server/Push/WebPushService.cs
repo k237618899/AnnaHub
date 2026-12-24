@@ -15,7 +15,7 @@ namespace AnnaHub.Server.Push
     public sealed class WebPushService
     {
         private sealed record VapidKeyFile(string PublicKey, string PrivateKey, string Subject);
-        private sealed record PushSubscriptionRecord(string Endpoint, string P256dh, string Auth);
+        private sealed record PushSubscriptionRecord(string Endpoint, string P256dh, string Auth, bool MuteGroups);
 
         private readonly NpgsqlDataSource _dataSource;
         private readonly ILogger<WebPushService> _logger;
@@ -74,16 +74,17 @@ namespace AnnaHub.Server.Push
             return new VapidDetails(subject, generated.PublicKey, generated.PrivateKey);
         }
 
-        public async Task SaveSubscriptionAsync(string endpoint, string p256dh, string auth, string userAgent, CancellationToken ct = default)
+        public async Task SaveSubscriptionAsync(string endpoint, string p256dh, string auth, string userAgent, bool muteGroups = false, CancellationToken ct = default)
         {
             long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             const string sql = """
-                INSERT INTO hub_push_subscriptions (endpoint, p256dh, auth, user_agent, created_at_ms, updated_at_ms)
-                VALUES (@endpoint, @p256dh, @auth, @user_agent, @now_ms, @now_ms)
+                INSERT INTO hub_push_subscriptions (endpoint, p256dh, auth, user_agent, mute_groups, created_at_ms, updated_at_ms)
+                VALUES (@endpoint, @p256dh, @auth, @user_agent, @mute_groups, @now_ms, @now_ms)
                 ON CONFLICT (endpoint) DO UPDATE SET
                     p256dh = EXCLUDED.p256dh,
                     auth = EXCLUDED.auth,
                     user_agent = EXCLUDED.user_agent,
+                    mute_groups = EXCLUDED.mute_groups,
                     updated_at_ms = EXCLUDED.updated_at_ms;
                 """;
 
@@ -92,6 +93,23 @@ namespace AnnaHub.Server.Push
             cmd.Parameters.AddWithValue("p256dh", p256dh);
             cmd.Parameters.AddWithValue("auth", auth);
             cmd.Parameters.AddWithValue("user_agent", userAgent ?? string.Empty);
+            cmd.Parameters.AddWithValue("mute_groups", muteGroups);
+            cmd.Parameters.AddWithValue("now_ms", nowMs);
+            await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        public async Task UpdateSubscriptionPreferencesAsync(string endpoint, bool muteGroups, CancellationToken ct = default)
+        {
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            const string sql = """
+                UPDATE hub_push_subscriptions
+                SET mute_groups = @mute_groups, updated_at_ms = @now_ms
+                WHERE endpoint = @endpoint;
+                """;
+
+            await using var cmd = _dataSource.CreateCommand(sql);
+            cmd.Parameters.AddWithValue("endpoint", endpoint);
+            cmd.Parameters.AddWithValue("mute_groups", muteGroups);
             cmd.Parameters.AddWithValue("now_ms", nowMs);
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
@@ -118,10 +136,11 @@ namespace AnnaHub.Server.Push
         {
             try
             {
-                // Check if chat is muted in DB before sending push
+                // Check if chat is muted in DB and whether it is a group/channel before sending push
                 string? chatTitle = null;
+                string? chatType = null;
                 bool isMuted = false;
-                const string chatSql = "SELECT title, is_muted FROM hub_chats WHERE platform = @platform AND chat_id = @chat_id LIMIT 1;";
+                const string chatSql = "SELECT title, chat_type, is_muted FROM hub_chats WHERE platform = @platform AND chat_id = @chat_id LIMIT 1;";
                 await using (var chatCmd = _dataSource.CreateCommand(chatSql))
                 {
                     chatCmd.Parameters.AddWithValue("platform", msg.Platform ?? string.Empty);
@@ -130,7 +149,8 @@ namespace AnnaHub.Server.Push
                     if (await reader.ReadAsync().ConfigureAwait(false))
                     {
                         chatTitle = reader.IsDBNull(0) ? null : reader.GetString(0);
-                        isMuted = !reader.IsDBNull(1) && reader.GetBoolean(1);
+                        chatType = reader.IsDBNull(1) ? null : reader.GetString(1);
+                        isMuted = !reader.IsDBNull(2) && reader.GetBoolean(2);
                     }
                 }
 
@@ -139,14 +159,20 @@ namespace AnnaHub.Server.Push
                     return;
                 }
 
+                bool isGroupLike = IsGroupLike(chatType, msg.ChatId);
+
                 var subs = new List<PushSubscriptionRecord>();
-                const string subSql = "SELECT endpoint, p256dh, auth FROM hub_push_subscriptions;";
+                const string subSql = "SELECT endpoint, p256dh, auth, mute_groups FROM hub_push_subscriptions;";
                 await using (var subCmd = _dataSource.CreateCommand(subSql))
                 await using (var reader = await subCmd.ExecuteReaderAsync().ConfigureAwait(false))
                 {
                     while (await reader.ReadAsync().ConfigureAwait(false))
                     {
-                        subs.Add(new PushSubscriptionRecord(reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+                        subs.Add(new PushSubscriptionRecord(
+                            reader.GetString(0),
+                            reader.GetString(1),
+                            reader.GetString(2),
+                            !reader.IsDBNull(3) && reader.GetBoolean(3)));
                     }
                 }
 
@@ -173,6 +199,10 @@ namespace AnnaHub.Server.Push
 
                 foreach (var sub in subs)
                 {
+                    if (isGroupLike && sub.MuteGroups)
+                    {
+                        continue;
+                    }
                     try
                     {
                         var pushSub = new PushSubscription(sub.Endpoint, sub.P256dh, sub.Auth);
@@ -192,6 +222,14 @@ namespace AnnaHub.Server.Push
             {
                 _logger.LogDebug(ex, "WebPush dispatch failed for {ChatId}", msg.ChatId);
             }
+        }
+
+        private static bool IsGroupLike(string? chatType, string? chatId)
+        {
+            string t = (chatType ?? string.Empty).ToLowerInvariant();
+            if (t == "group" || t == "channel") return true;
+            string id = (chatId ?? string.Empty).ToLowerInvariant();
+            return id.Contains(":group:") || id.Contains(":channel:") || id.EndsWith("@g.us") || id.EndsWith("@thread.v2");
         }
 
         private static string TryGetHost(string endpoint)
