@@ -528,7 +528,9 @@
     const ind = btn.querySelector('.chat-indicators');
     if (ind) {
       let mute = ind.querySelector('.mute-icon');
-      if (chat.is_muted) {
+      const isGroup = window.AnnaHubClient.isGroupLike(chat.chat_type, chat.chat_id);
+      const showMuted = !!chat.is_muted || (isGroup && !!state.prefs.muteGroups);
+      if (showMuted) {
         if (!mute) {
           mute = document.createElement('span');
           mute.className = 'mute-icon';
@@ -815,7 +817,7 @@
 
     const ind = document.createElement('div');
     ind.className = 'chat-indicators';
-    if (chat.is_muted) {
+    if (chat.is_muted || (window.AnnaHubClient.isGroupLike(chat.chat_type, chat.chat_id) && state.prefs.muteGroups)) {
       const mute = document.createElement('span');
       mute.className = 'mute-icon';
       mute.textContent = '🔇';
@@ -1894,6 +1896,7 @@
   el.settingMuteGroups.addEventListener('change', () => {
     state.prefs.muteGroups = el.settingMuteGroups.checked;
     savePrefs();
+    scheduleRenderSidebar();
     syncWebPushPreferences().catch(() => {});
   });
 

@@ -1,4 +1,5 @@
 using System;
+using System.Text.Json.Serialization;
 using AnnaHub.Server.Push;
 using AnnaHub.Server.Security;
 using Microsoft.AspNetCore.Builder;
@@ -11,8 +12,13 @@ namespace AnnaHub.Server.Endpoints
     public static class WebPushEndpoints
     {
         public sealed record PushKeysDto(string? P256dh, string? Auth);
-        public sealed record PushSubscribeRequest(string? Endpoint, PushKeysDto? Keys, bool? MuteGroups = null);
-        public sealed record PushPreferencesRequest(string? Endpoint, bool MuteGroups);
+        public sealed record PushSubscribeRequest(
+            string? Endpoint,
+            PushKeysDto? Keys,
+            [property: JsonPropertyName("mute_groups")] bool? MuteGroups = null);
+        public sealed record PushPreferencesRequest(
+            string? Endpoint,
+            [property: JsonPropertyName("mute_groups")] bool MuteGroups);
         public sealed record PushUnsubscribeRequest(string? Endpoint);
 
         public static IEndpointRouteBuilder MapWebPushEndpoints(this IEndpointRouteBuilder endpoints)
