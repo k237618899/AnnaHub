@@ -746,7 +746,13 @@ namespace AnnaHub.Core.Adapters.Teams
                         }
                         if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
                         {
-                            continue;
+                            var sysLabel = FormatTeamsSystemEvent(mo);
+                            if (string.IsNullOrEmpty(sysLabel)) continue;
+                            segments.Clear();
+                            segments.Add(new HubSegmentDto { Type = "text", Text = sysLabel });
+                            senderName = "系統";
+                            senderAad = "system";
+                            isSelf = false;
                         }
                         long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
 
@@ -1007,6 +1013,92 @@ namespace AnnaHub.Core.Adapters.Teams
             return updated;
         }
 
+        private static string FormatTeamsSystemEvent(JObject mo)
+        {
+            var detail = mo["eventDetail"] as JObject;
+            if (detail == null) return string.Empty;
+            var odataType = detail["@odata.type"]?.ToString() ?? string.Empty;
+            if (string.IsNullOrEmpty(odataType)) return string.Empty;
+
+            if (odataType.EndsWith("callStartedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "[會議開始]";
+            }
+            if (odataType.EndsWith("callEndedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                var dur = FormatIsoDuration(detail["callDuration"]?.ToString());
+                return string.IsNullOrEmpty(dur) ? "[會議結束]" : $"[會議結束 {dur}]";
+            }
+            if (odataType.EndsWith("callRecordingEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                var status = detail["callRecordingStatus"]?.ToString() ?? string.Empty;
+                if (string.Equals(status, "initial", StringComparison.OrdinalIgnoreCase))
+                    return "[開始錄製]";
+                if (string.Equals(status, "chunkFinished", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(status, "success", StringComparison.OrdinalIgnoreCase))
+                    return "[錄製已停止]";
+                return "[錄製狀態變更]";
+            }
+            if (odataType.EndsWith("callTranscriptEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "[會議逐字稿已就緒]";
+            }
+            if (odataType.EndsWith("membersAddedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                var names = ExtractEventMemberNames(detail["members"] as JArray);
+                return string.IsNullOrEmpty(names) ? "[成員加入]" : $"[成員加入: {names}]";
+            }
+            if (odataType.EndsWith("membersDeletedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                var names = ExtractEventMemberNames(detail["members"] as JArray);
+                return string.IsNullOrEmpty(names) ? "[成員離開]" : $"[成員離開: {names}]";
+            }
+            if (odataType.EndsWith("chatRenamedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                var newName = detail["chatDisplayName"]?.ToString() ?? string.Empty;
+                return string.IsNullOrEmpty(newName) ? "[聊天室已重新命名]" : $"[群名變更: {newName}]";
+            }
+            if (odataType.EndsWith("messagePinnedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "[已置頂訊息]";
+            }
+            if (odataType.EndsWith("messageUnpinnedEventMessageDetail", StringComparison.OrdinalIgnoreCase))
+            {
+                return "[已取消置頂]";
+            }
+            return string.Empty;
+        }
+
+        private static string ExtractEventMemberNames(JArray? members)
+        {
+            if (members == null || members.Count == 0) return string.Empty;
+            var list = new List<string>();
+            foreach (var m in members)
+            {
+                var dn = m?["displayName"]?.ToString()?.Trim();
+                if (!string.IsNullOrEmpty(dn)) list.Add(dn);
+            }
+            if (list.Count == 0) return string.Empty;
+            return list.Count <= 2 ? string.Join("、", list) : $"{list[0]}、{list[1]} 等 {list.Count} 人";
+        }
+
+        private static string FormatIsoDuration(string? iso)
+        {
+            if (string.IsNullOrWhiteSpace(iso)) return string.Empty;
+            try
+            {
+                var ts = System.Xml.XmlConvert.ToTimeSpan(iso);
+                if (ts.TotalSeconds <= 0) return string.Empty;
+                return ts.TotalHours >= 1
+                    ? $"{(int)ts.TotalHours}:{ts.Minutes:D2}:{ts.Seconds:D2}"
+                    : $"{ts.Minutes}:{ts.Seconds:D2}";
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
         private static bool ShouldSkipTeamsSystemMessage(JObject mo, string bodyHtml, List<HubSegmentDto> segments)
         {
             if (segments == null || segments.Count == 0) return true;
@@ -1258,7 +1350,16 @@ namespace AnnaHub.Core.Adapters.Teams
                             }
                             if (!string.IsNullOrWhiteSpace(text)) segments.Add(new HubSegmentDto { Type = "text", Text = text });
                             if (imageSegments.Count > 0) segments.AddRange(imageSegments);
-                            if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments)) continue;
+                            if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
+                            {
+                                var sysLabel = FormatTeamsSystemEvent(mo);
+                                if (string.IsNullOrEmpty(sysLabel)) continue;
+                                segments.Clear();
+                                segments.Add(new HubSegmentDto { Type = "text", Text = sysLabel });
+                                senderName = "系統";
+                                senderAad = "system";
+                                isSelf = false;
+                            }
                             long tsMs = ParseIsoMs(mo["createdDateTime"]?.ToString());
 
                             var dto = new HubMessageDto
