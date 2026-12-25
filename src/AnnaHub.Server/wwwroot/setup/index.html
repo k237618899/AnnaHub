@@ -476,6 +476,7 @@
               <label class="field-label" for="teamsMode">Bridge Storage Mode</label>
               <select id="teamsMode" onchange="updateTeamsModeUi(); syncFormToJson();">
                 <option value="onedrive_docker">OneDrive Docker (Recommended)</option>
+                <option value="sftp_docker">SFTP Docker (Optional / Fast Direct)</option>
                 <option value="rclone">rclone Remote (OneDrive / Cloud)</option>
                 <option value="local">Local Directory</option>
               </select>
@@ -489,6 +490,10 @@
               <label class="field-label" for="teamsBridgeDir">Local Bridge Directory</label>
               <input id="teamsBridgeDir" type="text" placeholder="/opt/teams-bridge/data" oninput="syncFormToJson()" />
               <div class="field-hint">Folder containing chats.json, msgs/, and outbox/.</div>
+            </div>
+            <div id="teamsSftpHintWrap" class="hidden" style="grid-column: 1 / -1; background: rgba(34, 197, 94, 0.08); border: 1px solid rgba(34, 197, 94, 0.35); border-radius: 10px; padding: 12px;">
+              <strong style="font-size:0.86rem;">SFTP Direct Bridge (Zero OneDrive Latency)</strong>
+              <div class="field-hint" style="margin-top:6px;">Uses <code>/bridge/sftp/AnnaTeamsBridge</code> with instant <code>FileSystemWatcher</code> inbox pickup. Start with <code>docker compose --profile sftp up -d</code> and point Power Automate's free <b>SFTP - SSH</b> connector to <code>/AnnaTeamsBridge/inbox</code>.</div>
             </div>
             <div id="teamsOneDriveAuthWrap" class="hidden" style="grid-column: 1 / -1; background: rgba(139, 92, 246, 0.08); border: 1px solid var(--border); border-radius: 10px; padding: 12px;">
               <div class="row between" style="margin-bottom:8px;">
@@ -662,12 +667,14 @@
     }
 
     const ONEDRIVE_DOCKER_BRIDGE_DIR = '/bridge/onedrive/AnnaTeamsBridge';
+    const SFTP_DOCKER_BRIDGE_DIR = '/bridge/sftp/AnnaTeamsBridge';
 
     function updateTeamsModeUi() {
       const mode = document.getElementById('teamsMode').value;
       document.getElementById('teamsRemoteWrap').classList.toggle('hidden', mode !== 'rclone');
       document.getElementById('teamsDirWrap').classList.toggle('hidden', mode !== 'local');
       document.getElementById('teamsOneDriveAuthWrap').classList.toggle('hidden', mode !== 'onedrive_docker');
+      document.getElementById('teamsSftpHintWrap').classList.toggle('hidden', mode !== 'sftp_docker');
     }
 
     async function openOneDriveAuthUrl() {
@@ -738,7 +745,12 @@
         const mode = document.getElementById('teamsMode').value;
         const useWebhookSend = document.getElementById('teamsUseWebhookSend').checked;
         const sendWebhookUrl = document.getElementById('teamsSendWebhookUrl').value.trim();
-        const cfg = mode === 'onedrive_docker'
+        const cfg = mode === 'sftp_docker'
+          ? {
+              useRclone: false,
+              bridgeDir: SFTP_DOCKER_BRIDGE_DIR
+            }
+          : mode === 'onedrive_docker'
           ? {
               useRclone: false,
               bridgeDir: ONEDRIVE_DOCKER_BRIDGE_DIR
@@ -790,8 +802,10 @@
         document.getElementById('qqCursorMode').value = cfg.historyCursorMode || 'auto';
       } else if (platform === 'teams') {
         const useRclone = cfg.useRclone !== undefined ? !!cfg.useRclone : !!cfg.rcloneRemote || (cfg.bridgeDir || '').includes(':');
-        const isOneDriveDocker = !useRclone && (cfg.bridgeDir || '').trim() === ONEDRIVE_DOCKER_BRIDGE_DIR;
-        document.getElementById('teamsMode').value = isOneDriveDocker ? 'onedrive_docker' : (useRclone ? 'rclone' : 'local');
+        const trimmedDir = (cfg.bridgeDir || '').trim();
+        const isSftpDocker = !useRclone && trimmedDir === SFTP_DOCKER_BRIDGE_DIR;
+        const isOneDriveDocker = !useRclone && trimmedDir === ONEDRIVE_DOCKER_BRIDGE_DIR;
+        document.getElementById('teamsMode').value = isSftpDocker ? 'sftp_docker' : (isOneDriveDocker ? 'onedrive_docker' : (useRclone ? 'rclone' : 'local'));
         document.getElementById('teamsRcloneRemote').value = cfg.rcloneRemote || '';
         document.getElementById('teamsBridgeDir').value = cfg.bridgeDir || '';
         document.getElementById('teamsUseWebhookSend').checked = !!cfg.useWebhookSend;

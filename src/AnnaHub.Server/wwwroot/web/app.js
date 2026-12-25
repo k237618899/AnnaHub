@@ -91,6 +91,8 @@
     stickers: [],
     stickersCount: 48,
     stickersLoaded: false,
+    stickersPromise: null,
+    stickersPrewarmed: false,
     popoverMode: null,     // null | 'emoji' | 'sticker'
     recorder: null,
     recordChunks: [],
@@ -398,6 +400,7 @@
     } finally {
       el.syncBtn.disabled = false;
     }
+    scheduleStickerPreload();
   }
 
   function resolveSelfAvatarUrl(primary) {
@@ -1107,13 +1110,76 @@
     return row;
   }
 
+  const PENDING_IMG_PLACEHOLDER_RE = /\[attachment:\s*([^\]]+?\.(?:png|jpe?g|gif|webp|bmp))\]|\[image\]/gi;
+
+  function buildPendingImageCard(msg, fileName) {
+    const isStale = msg && msg.timestamp && (Date.now() - Number(msg.timestamp)) > 5 * 60 * 1000;
+    const card = document.createElement('div');
+    card.className = 'msg-img-loading' + (isStale ? ' is-stale' : '');
+    if (!isStale) {
+      const spinner = document.createElement('span');
+      spinner.className = 'msg-img-spinner';
+      spinner.setAttribute('aria-hidden', 'true');
+      card.appendChild(spinner);
+    }
+    const meta = document.createElement('span');
+    meta.className = 'msg-img-loading-text';
+    const label = document.createElement('span');
+    label.textContent = isStale ? '圖片暫未載入' : '圖片載入中...';
+    meta.appendChild(label);
+    if (fileName) {
+      const name = document.createElement('span');
+      name.className = 'msg-img-loading-name';
+      name.textContent = fileName;
+      meta.appendChild(name);
+    }
+    card.appendChild(meta);
+    return card;
+  }
+
+  function buildTextSegment(msg, text) {
+    const raw = String(text || '');
+    const isTeams = msg && msg.platform === 'teams';
+    if (!isTeams || (!raw.includes('[attachment:') && !raw.includes('[image]'))) {
+      const span = document.createElement('span');
+      span.textContent = raw;
+      return span;
+    }
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    let matched = false;
+    PENDING_IMG_PLACEHOLDER_RE.lastIndex = 0;
+    let m;
+    while ((m = PENDING_IMG_PLACEHOLDER_RE.exec(raw)) !== null) {
+      matched = true;
+      const before = raw.slice(lastIdx, m.index).trim();
+      if (before) {
+        const span = document.createElement('span');
+        span.textContent = before;
+        frag.appendChild(span);
+      }
+      frag.appendChild(buildPendingImageCard(msg, (m[1] || '').trim()));
+      lastIdx = PENDING_IMG_PLACEHOLDER_RE.lastIndex;
+    }
+    if (!matched) {
+      const span = document.createElement('span');
+      span.textContent = raw;
+      return span;
+    }
+    const after = raw.slice(lastIdx).trim();
+    if (after) {
+      const span = document.createElement('span');
+      span.textContent = after;
+      frag.appendChild(span);
+    }
+    return frag;
+  }
+
   function buildSegmentElement(msg, seg) {
     if (!seg) return null;
 
     if (seg.type === 'text') {
-      const span = document.createElement('span');
-      span.textContent = seg.text || '';
-      return span;
+      return buildTextSegment(msg, seg.text || '');
     }
 
     if (seg.type === 'reply') {
@@ -1541,6 +1607,58 @@
     clearChildren(el.popoverPanel);
   }
 
+  function warmStickerImages(urls) {
+    if (!Array.isArray(urls) || urls.length === 0) return;
+    const queue = urls.slice(0, 48).map((u) => client.resolveMediaUrl(u)).filter(Boolean);
+    let idx = 0;
+    const workers = Math.min(4, queue.length);
+    const next = () => {
+      if (idx >= queue.length) return;
+      const src = queue[idx++];
+      const img = new Image();
+      img.decoding = 'async';
+      img.onload = next;
+      img.onerror = next;
+      img.src = src;
+    };
+    for (let i = 0; i < workers; i++) next();
+  }
+
+  function preloadStickers(forceRefresh = false) {
+    if (state.stickersLoaded && !forceRefresh) return Promise.resolve(state.stickers);
+    if (state.stickersPromise && !forceRefresh) return state.stickersPromise;
+    state.stickersPromise = client.call('stickers.list', 'qq', { count: state.stickersCount })
+      .then((list) => {
+        state.stickers = Array.isArray(list) ? list : [];
+        state.stickersLoaded = true;
+        if (!state.stickersPrewarmed) {
+          state.stickersPrewarmed = true;
+          warmStickerImages(state.stickers);
+        }
+        return state.stickers;
+      })
+      .catch(() => {
+        if (!state.stickersLoaded) state.stickers = [];
+        return state.stickers;
+      })
+      .finally(() => {
+        state.stickersPromise = null;
+      });
+    return state.stickersPromise;
+  }
+
+  function scheduleStickerPreload() {
+    if (state.stickersLoaded || state.stickersPromise) return;
+    const hasQq = state.platforms.some((p) => p && (p.platform || '').toLowerCase() === 'qq' && p.connected);
+    if (!hasQq) return;
+    const run = () => { preloadStickers(); };
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(run, { timeout: 2500 });
+    } else {
+      setTimeout(run, 1500);
+    }
+  }
+
   async function openEmojiPopover(mode) {
     if (state.popoverMode === mode && !el.popoverPanel.classList.contains('hidden')) {
       closePopover();
@@ -1599,13 +1717,7 @@
       loading.textContent = '載入收藏表情中...';
       loading.style.fontSize = '12px';
       grid.appendChild(loading);
-      try {
-        const list = await client.call('stickers.list', 'qq', { count: state.stickersCount });
-        state.stickers = Array.isArray(list) ? list : [];
-        state.stickersLoaded = true;
-      } catch {
-        state.stickers = [];
-      }
+      await preloadStickers();
       clearChildren(grid);
     }
 
@@ -1652,6 +1764,7 @@
         moreBtn.textContent = '載入中...';
         state.stickersCount += 48;
         state.stickersLoaded = false;
+        state.stickersPrewarmed = false;
         state.popoverMode = null;
         await openEmojiPopover('sticker');
         requestAnimationFrame(() => {

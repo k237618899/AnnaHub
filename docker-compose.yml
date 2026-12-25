@@ -34,6 +34,7 @@ services:
       - tg_data:/data/telegram
       - onedrive_data:/bridge/onedrive
       - onedrive_conf:/bridge/onedrive-conf
+      - sftp_data:/bridge/sftp/AnnaTeamsBridge
     depends_on:
       postgres:
         condition: service_healthy
@@ -67,6 +68,17 @@ services:
       - onedrive_data:/onedrive/data
     restart: unless-stopped
 
+  sftp:
+    profiles: ["sftp"]
+    image: atmoz/sftp:alpine
+    ports:
+      - "${SFTP_BRIDGE_BIND:-127.0.0.1}:${SFTP_BRIDGE_PORT:-2222}:22"
+    volumes:
+      - sftp_data:/home/annahub/AnnaTeamsBridge
+      - ./docker/sftp/99-keepalive.conf:/etc/ssh/sshd_config.d/99-keepalive.conf:ro
+    command: "annahub:${SFTP_BRIDGE_PASS:-change-me-sftp-pass}:1000:1000:AnnaTeamsBridge,AnnaTeamsBridge/inbox,AnnaTeamsBridge/msgs,AnnaTeamsBridge/avatars,AnnaTeamsBridge/outbox"
+    restart: unless-stopped
+
 volumes:
   pgdata:
   wa_data:
@@ -74,3 +86,4 @@ volumes:
   media_cache:
   onedrive_conf:
   onedrive_data:
+  sftp_data:
