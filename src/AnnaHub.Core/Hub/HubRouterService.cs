@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using AnnaHub.Contracts;
@@ -403,7 +404,7 @@ namespace AnnaHub.Core.Hub
 
             await _repository.UpsertMessageAsync(sent, ct).ConfigureAwait(false);
 
-            string normalized = NormalizeSegmentsText(sent.Segments ?? segments);
+            string normalized = BuildEchoMatchKey(sent.Segments ?? segments);
             TrackPendingOutgoing(plat, chatId, normalized, sent.Timestamp, sent.MessageId, clientMsgId);
 
             return OkResponse(id, JToken.FromObject(sent));
@@ -769,7 +770,7 @@ namespace AnnaHub.Core.Hub
             out PendingOutgoingSend matched)
         {
             long nowMs = incoming.Timestamp > 0 ? incoming.Timestamp : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            string normalized = NormalizeSegmentsText(incoming.Segments);
+            string normalized = BuildEchoMatchKey(incoming.Segments);
 
             lock (_pendingLock)
             {
@@ -825,6 +826,30 @@ namespace AnnaHub.Core.Hub
         private void PrunePendingLocked(long referenceMs)
         {
             _pendingSends.RemoveAll(p => referenceMs - p.TimestampMs > PendingEchoWindowMs);
+        }
+
+        private static readonly Regex EchoFileTimestampPrefixRegex = new(@"^\d{6}_", RegexOptions.Compiled);
+
+        private static string BuildEchoMatchKey(IEnumerable<HubSegmentDto>? segments)
+        {
+            if (segments == null) return string.Empty;
+            string text = NormalizeSegmentsText(segments);
+            if (!string.IsNullOrEmpty(text)) return text;
+
+            foreach (var seg in segments)
+            {
+                if (seg != null &&
+                    string.Equals(seg.Type, "file", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(seg.FileName))
+                {
+                    string name = EchoFileTimestampPrefixRegex.Replace(seg.FileName.Trim(), string.Empty);
+                    if (!string.IsNullOrWhiteSpace(name))
+                    {
+                        return "file:" + name;
+                    }
+                }
+            }
+            return string.Empty;
         }
 
         private static string NormalizeSegmentsText(IEnumerable<HubSegmentDto>? segments)

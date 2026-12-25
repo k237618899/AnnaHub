@@ -125,7 +125,17 @@ namespace AnnaHub.Server.Endpoints
                 context.Response.Headers.CacheControl = isPersistentAvatar
                     ? "private, max-age=604800, immutable"
                     : "private, max-age=86400";
-                return Results.File(result.FilePath, result.MimeType, enableRangeProcessing: true);
+                string? rawName = context.Request.Query["name"].ToString();
+                string? downloadName = null;
+                if (!string.IsNullOrWhiteSpace(rawName))
+                {
+                    var cleaned = Path.GetFileName(rawName.Trim());
+                    if (!string.IsNullOrWhiteSpace(cleaned))
+                    {
+                        downloadName = cleaned;
+                    }
+                }
+                return Results.File(result.FilePath, result.MimeType, fileDownloadName: downloadName, enableRangeProcessing: true);
             });
 
             endpoints.MapPost("/media/upload", async (

@@ -301,6 +301,7 @@ namespace AnnaHub.Tests
 
                 Assert.NotNull(url1);
                 Assert.Contains("/media/", url1!);
+                Assert.Contains("name=spec.pdf", url1!);
                 Assert.Equal(url1, url2);
                 Assert.Equal(1, handler.CallCount);
             }

@@ -524,7 +524,7 @@ namespace AnnaHub.Core.Adapters.Teams
                 var deadline = DateTimeOffset.UtcNow.AddSeconds(45);
                 while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
                 {
-                    await Task.Delay(500, ct).ConfigureAwait(false);
+                    await Task.Delay(200, ct).ConfigureAwait(false);
                     if (await BridgeFileExistsAsync(errRel, ct).ConfigureAwait(false))
                     {
                         return null;
@@ -539,8 +539,10 @@ namespace AnnaHub.Core.Adapters.Teams
                         var (_, url) = await proxy.SaveUploadAsync(ms, safeName, mime, ct, persistent: false).ConfigureAwait(false);
                         if (!string.IsNullOrWhiteSpace(url))
                         {
-                            _resolvedFileUrls[fileId] = url;
-                            return url;
+                            var sep = url.Contains('?') ? "&" : "?";
+                            var namedUrl = $"{url}{sep}name={Uri.EscapeDataString(safeName)}";
+                            _resolvedFileUrls[fileId] = namedUrl;
+                            return namedUrl;
                         }
                         return null;
                     }
@@ -714,10 +716,11 @@ namespace AnnaHub.Core.Adapters.Teams
                         }
                         else
                         {
+                            var sep = url.Contains('?') ? "&" : "?";
                             media.Add(new HubSegmentDto
                             {
                                 Type = "file",
-                                Url = url,
+                                Url = $"{url}{sep}name={Uri.EscapeDataString(safeName)}",
                                 FileName = safeName,
                                 FileSize = bytes.Length,
                                 MimeType = contentType
