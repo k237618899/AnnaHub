@@ -11,7 +11,7 @@
 | 平台 | 整合方式 | 狀態 | 特色 |
 |---|---|---|---|
 | **QQ** | 內建 `OneBot11HubAdapter` | ✅ 已可用 | 相容 LLOneBot / LuckyLilliaBot / NapCat；支援 `seq:`/`id:` 歷史游標、好友分組、收藏表情、引用回覆、轉發解析、`rkey` 過期自動刷新、`base64://` 本機媒體外發 |
-| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive（`abraunegg/onedrive` Docker 容器或 `rclone`）橋接，附 5 條可匯入去識別化模板（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)）；支援 Webhook 1–3 秒加速發送、即時觸發收訊、`hostedContents/$value` 內嵌圖片、`Office 365 Users` 頭像同步、Adaptive/Hero Card 文字提取、140+ QQ 表情轉 Emoji 與去重防誤報 |
+| **Microsoft Teams** | 內建 `TeamsHubAdapter` | ✅ 已可用 | 透過 Power Automate + OneDrive（`abraunegg/onedrive` Docker 容器、`rclone`，或選配 `SFTP` profile）橋接，附 **8** 條可匯入去識別化模板（詳見 [設定指南](docs/TEAMS_POWER_AUTOMATE.md)）；支援 Webhook 1–3 秒加速發送、即時 `inbox/` 收訊、`hostedContents` 與 SharePoint `attachmentContents` 圖片、**雙向非圖片附檔**（入站 `file.resolve` 按需下載並還原 `?name=` 原檔名、出站 `<= 15 MB` 經 `OneDrive for Business` 上傳）、出站 BMP/WebP 自動轉 PNG、`Office 365 Users` 頭像同步、Adaptive/Hero Card 文字提取、140+ QQ 表情轉 Emoji 與檔案／圖片去重防誤報 |
 | **WhatsApp** | Go Sidecar `adapters/wa-adapter`（`whatsmeow`） | ✅ 已可用 | `/setup` 網頁即時 QR 掃碼與一鍵 Reconnect 重產、E2EE 媒體解密轉存 Hub、聯絡人去重（過濾 `@lid` 別名）、群組 `@g.us` 識別、`@提及` 解析、`ON_DEMAND` 按需補拉舊訊息、聯絡人/群組頭像同步、舊歷史媒體按需解密（32 MiB 記憶體 LRU，重啟後需重新同步）、`media.resolve`/`file.resolve` 媒體解析、外發與上傳端點 `X-Adapter-Token` 驗證（跨源重定向剝離） |
 | **Telegram** | 內建 `TelegramHubAdapter`（`WTelegramClient` + `QRCoder`） | ✅ 已可用 | `/setup` 網頁即時 **QR 掃碼登入 + 2FA 密碼互動驗證**（可選手機驗證碼模式）、**重啟免重掃自動續期**（`Users_GetUsers(InputUser.Self)`）、聊天室與發言者背景頭像同步（永久區免淘汰）、`-100...` 頻道/超級群組 ID 正規化、即時新訊／編輯／已讀回執、`FetchMessageAsync` 舊圖回源重抓、**影片按需下載並轉碼 540p**、圖片壓縮 `1024px`、Unix `0700`/`0600` session 權限與日誌機敏值遮罩 |
 | **Web PWA（`/web/`）** | 內建靜態託管 | ✅ 已可用 | 響應式雙欄／行動版 UI、支援 **AnnaHub 多平台聚合**與 **OneBot 11 直連 WS**、**VAPID Web Push 推播（含群組靜音同步）**、樂觀發送、`Ctrl+V` 貼圖上傳、keyed DOM 局部更新、可拖曳列表欄寬、可摺疊好友分組、區隔平台徽章顏色、4 條併發限流與自動重試、iOS standalone PWA 適配 |
@@ -131,7 +131,7 @@ AnnaHub/
 ├── adapters/
 │   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
 ├── tests/
-│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 54 項全數通過，涵蓋媒體安全、路由去重、Telegram 與合約序列化）
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 62 項全數通過，涵蓋媒體安全、路由去重、Teams 附件、Telegram 與合約序列化）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
 

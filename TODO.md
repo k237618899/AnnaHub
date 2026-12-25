@@ -1,5 +1,26 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.5.2` — 2026-12-25)
+
+- [x] **Teams 雙向非圖片附件與下載檔名還原**：
+  - [x] **入站按需下載（Phase 1）**：`TeamsHubAdapter` 解析 `reference` 非圖片附件為可點擊檔案卡片（`teamsref:...`），`file.resolve` 透過單飛去重（`_inFlightFileResolves`）、`CachedFileExists`、`files/{requestId}.bin`/`.err` 200ms 輪詢（45s 逾時）與 `try/finally` 清理回傳下載連結。
+  - [x] **出站附件上傳（Phase 2）**：`SendMessageAsync` 支援 `<= 15 MB` 非圖片 `FileSegment` 經 `sendWebhookUrl` 送出 `{ fileName, mimeType, fileBase64, graphBody }`（`SanitizeOutgoingFileName` 淨化檔名並限長 120 字元）；`BuildGraphBodyAsync` 將圖片類 `FileSegment` 轉為內嵌 `hostedContents`。
+  - [x] **原檔名還原與去重**：`MediaEndpoints.cs` 支援 `?name=` 查詢參數設定 `Content-Disposition` 原檔名（不再顯示 hash 檔名）；`HubRouterService.BuildEchoMatchKey` 對出站 `file` 回音剝離 `^\d{6}_` 時間前綴去重。
+  - [x] **`/setup/` 設定擴充**：新增加密儲存的 `File Fetch Webhook URL (optional)` 欄位（`teamsFetchFileWebhookUrl`）。
+- [x] **Teams 圖片相容、Web 載入體驗與 SFTP 選配橋接**：
+  - [x] `NormalizeTeamsImageAsync` 透過 `ffmpeg` 將出站 BMP/WebP 轉碼為 PNG 以相容 Graph `hostedContents`；支援 `attachmentContents[]` 與 SharePoint `application/octet-stream` 圖片嗅探。
+  - [x] 整合選配 `atmoz/sftp:alpine` Docker profile 與 `teams-fetch-sftp-realtime.zip`、`teams-fetch-inbox-realtime.zip`（含 SharePoint 附件抓圖）。
+  - [x] Web PWA（`sw.js` `annanext-web-v19`）：QQ 收藏表情預載、待補圖 Teams 圖片顯示「圖片載入中...」／「圖片暫未載入」卡片、貼上防重複與 Teams 自己頭像回退。
+- [x] **Power Automate 模板全數去識別化與命名統一（8 條）**：
+  - [x] 清除 `teams-fetch-inbox-realtime.zip` 與 `teams-fetch-sftp-realtime.zip` 內殘留的 `creator.id` / `tenantId` / `lastModifiedBy`，並統一所有 8 條模板的 `displayName` 與 `description`。
+  - [x] 修正 `teams-fetch-file-webhook.zip` 孤立 `Microsoft Teams` 連線資源，並將 `teams-send-webhook.zip` 的 `CreateShareLinkV2` 參數改為扁平結構（`id`, `type`, `scope`）。
+  - [x] 同步更新 [docs/TEAMS_POWER_AUTOMATE.md](docs/TEAMS_POWER_AUTOMATE.md)。
+- [x] **單元測試**：`AnnaHub.Tests` **62/62** 全數通過。
+
+## 已完成里程碑 (`v0.5.1` — 2026-12-24)
+
+- [x] **Teams 系統事件格式化**：跳過無意義 `[Empty]` 系統氣泡，並將 Graph `eventDetail` 轉為可讀標籤（`[會議開始]`、`[會議結束 mm:ss]`、`[開始錄製]`/`[錄製已停止]`、`[成員加入]`/`[成員離開]`、`[群名變更]`、`[已置頂訊息]`）。
+
 ## 已完成里程碑 (`v0.5.0` — 2026-12-24)
 
 - [x] **Web Push（VAPID）推播通知與群組靜音**：

@@ -8,20 +8,25 @@
 
 ## 直接匯入模板（已去識別化）
 
-倉庫已內附 7 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
+倉庫已內附 **8** 條實機驗證通過且完全去識別化的 Power Automate 匯出包（已移除個人信箱、用戶 ID、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
 
-| 用途 | 模板檔案 | 建議設定／注意事項 |
-|---|---|---|
-| **SFTP 直傳即時收訊**（免 OneDrive 延遲・最快） | [power-automate/teams-fetch-sftp-realtime.zip](power-automate/teams-fetch-sftp-realtime.zip) | 使用免費標準 **`SFTP - SSH`** 連接器直傳 `/AnnaTeamsBridge/inbox/`（先文字、後補圖），徹底繞開 OneDrive 20–30 秒推送延遲 |
-| **即時抓取單條訊息＋圖片**（`inbox/` 極速推薦） | [power-automate/teams-fetch-inbox-realtime.zip](power-automate/teams-fetch-inbox-realtime.zip) | 僅拉取新增的單條訊息與本條 `hostedContents` 圖片寫入 `/AnnaTeamsBridge/inbox/`（純文字僅 ~1 KB，讀完自動刪），大幅降低延遲 |
-| **即時抓取訊息**（事件驅動） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | 使用 `在添加新的聊天消息时` 觸發；`应用到每一个` 已設並行度 `1` |
-| **定時抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；模板已補齊兩層 `Foreach` **並行度 = `1`** 防止變數競爭 |
-| **同步聯絡人頭像** | [power-automate/teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip) | 使用 `Office 365 Users → 获取用户照片 (V2)`（Teams 連接器不開放 `/users/{id}/photo/$value`），建議每 12–24 小時跑一次 |
-| **按需下載非圖片附件 Webhook**（`file.resolve`） | [power-automate/teams-fetch-file-webhook.zip](power-automate/teams-fetch-file-webhook.zip) | 保留 `TeamsWebhook` 免 Premium；點開 PDF／ZIP 等附件卡片時才從 SharePoint 抓進 `/AnnaTeamsBridge/files/{requestId}.bin`（失敗寫 `.err` 快速失敗） |
-| **Webhook 加速發送＋附件上傳**（推薦） | [power-automate/teams-send-webhook.zip](power-automate/teams-send-webhook.zip) | 匯入後保留 `manual` + `Do_Not_Remove_FlowIL` 觸發器；帶 `fileName`/`fileBase64`（上限 15 MB）時自動經 `OneDrive for Business` 上傳並附掛 `reference` 附件，否則沿用 `graphBody` 發送 |
-| **OneDrive Outbox 發送**（備用） | [power-automate/teams-send-onedrive.zip](power-automate/teams-send-onedrive.zip) | 匯入後**務必重新選擇**自己的 `/AnnaTeamsBridge/outbox` 資料夾 |
+| 用途 | 模板檔案 | 匯入顯示名稱 | 建議設定／注意事項 |
+|---|---|---|---|
+| **即時抓取單條訊息＋圖片**（OneDrive 推薦） | [power-automate/teams-fetch-inbox-realtime.zip](power-automate/teams-fetch-inbox-realtime.zip) | `AnnaHub Teams Fetch Inbox (OneDrive)` | 僅拉取新增的單條訊息、`hostedContents` 與 SharePoint 附件圖寫入 `/AnnaTeamsBridge/inbox/`（讀完自動刪）；建議搭配 `OneDrive Docker`（WebSocket + `inotify`） |
+| **SFTP 直傳即時收訊**（免 OneDrive 延遲） | [power-automate/teams-fetch-sftp-realtime.zip](power-automate/teams-fetch-sftp-realtime.zip) | `AnnaHub Teams Fetch Inbox (SFTP)` | 使用免費標準 **`SFTP - SSH`** 連接器直傳 `/AnnaTeamsBridge/inbox/`（先文字、後補圖），適合有固定公網 TCP 埠／VPS 反向隧道的環境 |
+| **定時全量抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | `AnnaHub Teams Fetch Scheduled (Fallback)` | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；兩層 `Foreach` 已設 **並行度 = `1`** 防止變數競爭 |
+| **舊版即時覆寫 `msgs/`**（相容保留） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | `AnnaHub Teams Fetch Legacy (msgs)` | 直接覆寫 `msgs/`，僅保留給舊部署相容；新部署請優先使用 `teams-fetch-inbox-realtime.zip` |
+| **按需下載非圖片附件 Webhook**（`file.resolve`） | [power-automate/teams-fetch-file-webhook.zip](power-automate/teams-fetch-file-webhook.zip) | `AnnaHub Teams Fetch File Webhook` | 保留 `manual` + `Do_Not_Remove_FlowIL` 免 Premium；僅需 `OneDrive` 與 `SharePoint` 連線；點開 PDF／ZIP／XLSX 等附件卡片時才抓進 `/AnnaTeamsBridge/files/{requestId}.bin`（失敗寫 `.err` 快速失敗） |
+| **Webhook 加速發送＋附件上傳**（推薦） | [power-automate/teams-send-webhook.zip](power-automate/teams-send-webhook.zip) | `AnnaHub Teams Send Webhook` | 保留 `manual` + `Do_Not_Remove_FlowIL` 免 Premium；帶 `fileName`/`fileBase64`（上限 15 MB）時自動經 `OneDrive for Business` 上傳、`CreateShareLinkV2`（扁平 `id`/`type`/`scope` 參數）並附掛 `reference` 附件，否則直接送出 `graphBody` |
+| **OneDrive Outbox 發送**（備用） | [power-automate/teams-send-onedrive.zip](power-automate/teams-send-onedrive.zip) | `AnnaHub Teams Send (OneDrive Outbox)` | 匯入後**務必重新選擇**自己的 `/AnnaTeamsBridge/outbox` 資料夾 |
+| **同步聯絡人頭像** | [power-automate/teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip) | `AnnaHub Teams Sync Avatars` | 使用 `Office 365 Users → 获取用户照片 (V2)`（Teams 連接器不開放 `/users/{id}/photo/$value`），建議每 12–24 小時跑一次 |
 
-> **安全提醒**：`teams-send-webhook.zip` 匯入並儲存後產生的 URL 含有 `sig=...` 密鑰，切勿貼到公開群組或提交至 Git。
+> **安全提醒**：`teams-send-webhook.zip` 與 `teams-fetch-file-webhook.zip` 匯入並儲存後產生的 URL 含有 `sig=...` 密鑰，切勿貼到公開群組或提交至 Git。
+
+### 推薦組合
+
+- **家用／浮動 STUN 埠（維護成本最低）**：`OneDrive Docker` + `teams-fetch-inbox-realtime.zip` + `teams-send-webhook.zip` + `teams-fetch-file-webhook.zip` + `teams-fetch-scheduled.zip`（低頻補漏）+ `teams-avatar-sync.zip`。
+- **固定公網 VPS / 反向隧道（最低收訊延遲）**：將 `teams-fetch-inbox-realtime.zip` 換為 `teams-fetch-sftp-realtime.zip` 並啟用 `sftp` Docker profile。
 
 ---
 
@@ -336,9 +341,22 @@ Power Automate 的 **`SFTP - SSH`** 屬於免費標準連接器（Standard，單
 
 ---
 
+### （選配）Flow 2C：按需下載非圖片附件 Webhook（`file.resolve`）
+
+搭配 `teams-fetch-file-webhook.zip`，只有在使用者點擊非圖片附件卡片（PDF／ZIP／XLSX／DOCX 等）時，才會從 SharePoint 按需抓回檔案：
+
+1. 匯入 [power-automate/teams-fetch-file-webhook.zip](power-automate/teams-fetch-file-webhook.zip)，僅需綁定 **`OneDrive`** 與 **`SharePoint`** 兩個標準連線（若匯入衝突，請改選「新建」而非「更新」舊流）。
+2. 儲存後複製該流 **`manual`** 觸發器產生的 HTTPS URL。
+3. 進入 AnnaHub **`/setup/`** → **Teams → Edit**，填入 **`File Fetch Webhook URL (optional)`**（後端 AES-GCM 加密儲存）並儲存重啟。
+4. 運作流程：客戶端送出 `file.resolve` → AnnaHub 以單飛去重呼叫此 Webhook → 流將二進位內容寫入 `/AnnaTeamsBridge/files/{requestId}.bin`（失敗則寫 `.err` 快速回錯）→ AnnaHub 每 `200ms` 輪詢（上限 45s）、轉存 `/media/`、清理暫存檔，並附帶 `?name=<原檔名>` 下載連結。
+
+---
+
 ## 常見注意事項
 
 - **UTF-8 BOM**：Power Automate 的 `json()` 不接受 UTF-8 BOM；`TeamsHubAdapter` 已內建自動剝離輸入 BOM 並以無 BOM UTF-8 寫出 `outbox/*.json`。
-- **發送延遲**：受限於 Power Automate 免費版 OneDrive 觸發器輪詢間隔，從送出訊息到 Teams 端實際出現約需數十秒至 1–2 分鐘。
+- **OneDrive Docker 權限**：`driveone/onedrive` 容器預設以 UID/GID `1000:1000` 執行；若 `annahub`（`root`）先建立了 `/bridge/onedrive` 內子目錄導致同步權限錯誤，請執行 `chown -R 1000:1000 /bridge/onedrive /bridge/onedrive-conf`。
+- **非圖片附件大小上限**：`teams-send-webhook.zip` 單檔上限 **15 MB**（Base64 JSON 傳輸）；圖片類 `FileSegment`（如 `+` → 檔案選取 `.png`/`.jpg`）會自動轉為內嵌 `hostedContents` 發送。
+- **發送延遲**：OneDrive Outbox 模式受限於免費觸發器輪詢間隔（約 1–2 分鐘）；改用 **Webhook (Fast)** 後可降至 **1–3 秒**。
 - **HTTP/2**：`TeamsHubAdapter` 已預設帶上 `--disable-http2` 避免個人版 OneDrive 長連線異常中斷。
 - **中國大陸／代理環境**：`rclone` 下載個人版 OneDrive 內容會連線 `my.microsoftpersonalcontent.com`，若使用透明代理請確認該網域未誤走 `DIRECT`。
