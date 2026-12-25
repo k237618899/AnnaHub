@@ -18,6 +18,84 @@ namespace AnnaHub.Tests
     public sealed class TeamsAndMediaTests
     {
         [Fact]
+        public void ExtractTeamsText_OmitsResolvedAttachmentPlaceholders()
+        {
+            var attachments = new JArray
+            {
+                new JObject { ["id"] = "att-1", ["contentType"] = "reference", ["name"] = "Anna_TD_SSR4+.png" },
+                new JObject { ["id"] = "att-2", ["contentType"] = "reference", ["name"] = "spec.pdf" }
+            };
+            var resolved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "att-1" };
+
+            string text = TeamsHubAdapter.ExtractTeamsText("<p>hello</p><attachment id=\"att-1\"></attachment>", attachments, resolved);
+
+            Assert.Equal("hello [attachment: spec.pdf]", text);
+        }
+
+        [Fact]
+        public async Task ExtractAttachmentMediaAsync_DecodesNestedPowerAutomateContentAndFiles()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-att-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var media = new MediaProxyService(tempDir, "test-secret");
+                var adapter = new TeamsHubAdapter(tempDir, useRclone: false, new NoOpTeamsRepo(), mediaStore: media);
+                string pngB64 = Convert.ToBase64String(new byte[]
+                {
+                    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04
+                });
+                string pdfB64 = Convert.ToBase64String(Encoding.UTF8.GetBytes("%PDF-1.4\n"));
+
+                var attachments = new JArray
+                {
+                    new JObject { ["id"] = "att-img", ["contentType"] = "reference", ["name"] = "Anna_TD_SSR4+.png" },
+                    new JObject { ["id"] = "att-pdf", ["contentType"] = "reference", ["name"] = "notes.pdf" }
+                };
+                var attachmentContents = new JArray
+                {
+                    new JObject
+                    {
+                        ["id"] = "att-img",
+                        ["name"] = "Anna_TD_SSR4+.png",
+                        ["content"] = new JObject
+                        {
+                            ["$content-type"] = "image/png",
+                            ["$content"] = pngB64
+                        }
+                    },
+                    new JObject
+                    {
+                        ["id"] = "att-pdf",
+                        ["name"] = "notes.pdf",
+                        ["contentBytes"] = pdfB64
+                    }
+                };
+
+                var (segments, resolvedKeys) = await adapter.ExtractAttachmentMediaAsync(attachments, attachmentContents, "m1", CancellationToken.None);
+
+                Assert.Equal(2, segments.Count);
+                Assert.Equal("image", segments[0].Type);
+                Assert.Equal("image/png", segments[0].MimeType);
+                Assert.Contains("/media/", segments[0].Url);
+
+                Assert.Equal("file", segments[1].Type);
+                Assert.Equal("notes.pdf", segments[1].FileName);
+                Assert.Equal("application/pdf", segments[1].MimeType);
+                Assert.Contains("att-img", resolvedKeys);
+                Assert.Contains("Anna_TD_SSR4+.png", resolvedKeys);
+                Assert.Contains("att-pdf", resolvedKeys);
+                Assert.Contains("notes.pdf", resolvedKeys);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
         public void DetectSelfAadFromChatIds_FindsCommonGuidAcrossOneOnOneChats()
         {
             string selfGuid = "11111111-2222-3333-4444-555555555555";
