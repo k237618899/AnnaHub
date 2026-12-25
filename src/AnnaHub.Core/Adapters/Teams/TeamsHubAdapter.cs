@@ -276,7 +276,38 @@ namespace AnnaHub.Core.Adapters.Teams
         public static string MapQqFaceToEmoji(int faceId)
             => QqFaceEmojiMap.TryGetValue(faceId, out string? emoji) ? emoji : $"[face:{faceId}]";
 
-        public static string ExtractTeamsText(string? htmlContent, JArray? attachments = null)
+        private static string BuildTeamsPreviewText(IReadOnlyList<HubSegmentDto>? segments)
+        {
+            if (segments == null || segments.Count == 0) return string.Empty;
+            var parts = new List<string>();
+            foreach (var seg in segments)
+            {
+                if (seg == null) continue;
+                if (!string.IsNullOrWhiteSpace(seg.Text))
+                {
+                    parts.Add(seg.Text.Trim());
+                }
+                else if (string.Equals(seg.Type, "image", StringComparison.OrdinalIgnoreCase))
+                {
+                    parts.Add("[image]");
+                }
+                else if (string.Equals(seg.Type, "video", StringComparison.OrdinalIgnoreCase))
+                {
+                    parts.Add("[video]");
+                }
+                else if (string.Equals(seg.Type, "audio", StringComparison.OrdinalIgnoreCase))
+                {
+                    parts.Add("[audio]");
+                }
+                else if (string.Equals(seg.Type, "file", StringComparison.OrdinalIgnoreCase))
+                {
+                    parts.Add(!string.IsNullOrWhiteSpace(seg.FileName) ? $"[file: {seg.FileName}]" : "[file]");
+                }
+            }
+            return string.Join(" ", parts).Trim();
+        }
+
+        public static string ExtractTeamsText(string? htmlContent, JArray? attachments = null, HashSet<string>? resolvedAttachmentKeys = null)
         {
             var sb = new StringBuilder();
             if (!string.IsNullOrEmpty(htmlContent))
@@ -302,7 +333,14 @@ namespace AnnaHub.Core.Adapters.Teams
             {
                 foreach (var att in attachments)
                 {
+                    string? attId = att["id"]?.Value<string>();
                     string? name = att["name"]?.Value<string>();
+                    if (resolvedAttachmentKeys != null &&
+                        ((!string.IsNullOrEmpty(attId) && resolvedAttachmentKeys.Contains(attId)) ||
+                         (!string.IsNullOrEmpty(name) && resolvedAttachmentKeys.Contains(name))))
+                    {
+                        continue;
+                    }
                     if (!string.IsNullOrEmpty(name))
                     {
                         if (sb.Length > 0) sb.Append(' ');
@@ -388,6 +426,168 @@ namespace AnnaHub.Core.Adapters.Teams
                     if (lines.Count >= 16) break;
                 }
             }
+        }
+
+        public async Task<(List<HubSegmentDto> Media, HashSet<string> ResolvedKeys)> ExtractAttachmentMediaAsync(
+            JArray? attachments,
+            JArray? attachmentContents,
+            string rawMid,
+            CancellationToken ct)
+        {
+            var media = new List<HubSegmentDto>();
+            var resolvedKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_mediaStore is not MediaProxyService proxy)
+            {
+                return (media, resolvedKeys);
+            }
+
+            var metaById = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
+            if (attachments != null)
+            {
+                foreach (var tok in attachments)
+                {
+                    if (tok is JObject attObj)
+                    {
+                        var aid = attObj["id"]?.Value<string>();
+                        if (!string.IsNullOrWhiteSpace(aid))
+                        {
+                            metaById[aid!] = attObj;
+                        }
+                    }
+                }
+            }
+
+            async Task ProcessArrayAsync(JArray? arr)
+            {
+                if (arr == null || arr.Count == 0) return;
+                foreach (var tok in arr)
+                {
+                    if (tok is not JObject item) continue;
+                    string? attId = item["id"]?.Value<string>();
+                    JObject? meta = (!string.IsNullOrWhiteSpace(attId) && metaById.TryGetValue(attId!, out var m)) ? m : null;
+                    string? fileName = item["name"]?.Value<string>() ?? meta?["name"]?.Value<string>();
+
+                    if (!string.IsNullOrWhiteSpace(attId) && resolvedKeys.Contains(attId!)) continue;
+                    if (string.IsNullOrWhiteSpace(attId) && !string.IsNullOrWhiteSpace(fileName) && resolvedKeys.Contains(fileName!)) continue;
+
+                    string? b64 = null;
+                    string? contentType = null;
+                    ExtractBinaryFromAttachmentToken(item, out b64, out contentType);
+                    if (string.IsNullOrWhiteSpace(b64)) continue;
+
+                    if (string.IsNullOrWhiteSpace(contentType) || string.Equals(contentType, "reference", StringComparison.OrdinalIgnoreCase))
+                    {
+                        contentType = InferMimeFromFileName(fileName) ?? "application/octet-stream";
+                    }
+
+                    try
+                    {
+                        int comma = b64!.IndexOf(',');
+                        string rawB64 = comma >= 0 ? b64.Substring(comma + 1) : b64;
+                        byte[] bytes = Convert.FromBase64String(rawB64);
+                        if (bytes.Length == 0) continue;
+
+                        string safeName = !string.IsNullOrWhiteSpace(fileName)
+                            ? Path.GetFileName(fileName!)
+                            : $"teams_{rawMid}{GetExtensionForMime(contentType!)}";
+                        if (string.IsNullOrWhiteSpace(safeName))
+                        {
+                            safeName = $"teams_{rawMid}{GetExtensionForMime(contentType!)}";
+                        }
+
+                        await using var ms = new MemoryStream(bytes);
+                        var (_, url) = await proxy.SaveUploadAsync(ms, safeName, contentType!, ct, persistent: false).ConfigureAwait(false);
+                        if (string.IsNullOrWhiteSpace(url)) continue;
+
+                        if (contentType!.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            media.Add(new HubSegmentDto { Type = "image", Url = url, MimeType = contentType });
+                        }
+                        else
+                        {
+                            media.Add(new HubSegmentDto
+                            {
+                                Type = "file",
+                                Url = url,
+                                FileName = safeName,
+                                FileSize = bytes.Length,
+                                MimeType = contentType
+                            });
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(attId)) resolvedKeys.Add(attId!);
+                        if (!string.IsNullOrWhiteSpace(fileName)) resolvedKeys.Add(fileName!);
+                    }
+                    catch
+                    {
+                        // Skip malformed attachment payloads
+                    }
+                }
+            }
+
+            await ProcessArrayAsync(attachmentContents).ConfigureAwait(false);
+            await ProcessArrayAsync(attachments).ConfigureAwait(false);
+            return (media, resolvedKeys);
+        }
+
+        private static void ExtractBinaryFromAttachmentToken(JObject item, out string? b64, out string? contentType)
+        {
+            b64 = item["contentBytes"]?.Value<string>() ?? item["$content"]?.Value<string>();
+            contentType = item["$content-type"]?.Value<string>() ?? item["contentType"]?.Value<string>();
+
+            if (string.IsNullOrWhiteSpace(b64) && item["content"] is JObject contentObj)
+            {
+                b64 = contentObj["$content"]?.Value<string>() ?? contentObj["contentBytes"]?.Value<string>();
+                string? nestedMime = contentObj["$content-type"]?.Value<string>() ?? contentObj["contentType"]?.Value<string>();
+                if (!string.IsNullOrWhiteSpace(nestedMime))
+                {
+                    contentType = nestedMime;
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(b64) && item["body"] is JObject bodyObj)
+            {
+                b64 = bodyObj["$content"]?.Value<string>() ?? bodyObj["contentBytes"]?.Value<string>();
+                string? bodyMime = bodyObj["$content-type"]?.Value<string>() ?? bodyObj["contentType"]?.Value<string>();
+                if (!string.IsNullOrWhiteSpace(bodyMime))
+                {
+                    contentType = bodyMime;
+                }
+            }
+        }
+
+        private static string? InferMimeFromFileName(string? fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName)) return null;
+            return Path.GetExtension(fileName).ToLowerInvariant() switch
+            {
+                ".png" => "image/png",
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".gif" => "image/gif",
+                ".webp" => "image/webp",
+                ".bmp" => "image/bmp",
+                ".pdf" => "application/pdf",
+                ".txt" => "text/plain",
+                ".zip" => "application/zip",
+                ".doc" => "application/msword",
+                ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                ".xls" => "application/vnd.ms-excel",
+                ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                ".ppt" => "application/vnd.ms-powerpoint",
+                ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                _ => null
+            };
+        }
+
+        private static string GetExtensionForMime(string mime)
+        {
+            if (mime.Contains("jpeg", StringComparison.OrdinalIgnoreCase) || mime.Contains("jpg", StringComparison.OrdinalIgnoreCase)) return ".jpg";
+            if (mime.Contains("gif", StringComparison.OrdinalIgnoreCase)) return ".gif";
+            if (mime.Contains("webp", StringComparison.OrdinalIgnoreCase)) return ".webp";
+            if (mime.Contains("bmp", StringComparison.OrdinalIgnoreCase)) return ".bmp";
+            if (mime.Contains("png", StringComparison.OrdinalIgnoreCase)) return ".png";
+            if (mime.Contains("pdf", StringComparison.OrdinalIgnoreCase)) return ".pdf";
+            return ".bin";
         }
 
         private async Task<List<HubSegmentDto>> ExtractHostedContentImagesAsync(JArray? hostedContents, string rawMid, CancellationToken ct)
@@ -790,7 +990,13 @@ namespace AnnaHub.Core.Adapters.Teams
                         string bodyHtml = bodyObj?["content"]?.ToString() ?? string.Empty;
                         var segments = new List<HubSegmentDto>();
                         var imageSegments = await ExtractHostedContentImagesAsync(mo["hostedContents"] as JArray, rawMid, ct).ConfigureAwait(false);
-                        string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
+                        var (attMedia, resolvedAttKeys) = await ExtractAttachmentMediaAsync(
+                            mo["attachments"] as JArray,
+                            mo["attachmentContents"] as JArray,
+                            rawMid,
+                            ct).ConfigureAwait(false);
+                        if (attMedia.Count > 0) imageSegments.AddRange(attMedia);
+                        string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, resolvedAttKeys);
                         if (imageSegments.Count > 0 && string.Equals(text.Trim(), "[image]", StringComparison.OrdinalIgnoreCase))
                         {
                             text = string.Empty;
@@ -872,7 +1078,7 @@ namespace AnnaHub.Core.Adapters.Teams
 
                     if (latestMsg != null && (!_initialized || chatNewMsgs > 0 || anyAvatarUpdated))
                     {
-                        string preview = latestMsg.Segments.FirstOrDefault()?.Text ?? string.Empty;
+                        string preview = BuildTeamsPreviewText(latestMsg.Segments);
                         if (!isOneOnOne && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(latestMsg.SenderName))
                         {
                             preview = $"{latestMsg.SenderName}: {preview}";
@@ -1402,7 +1608,13 @@ namespace AnnaHub.Core.Adapters.Teams
                             string bodyHtml = bodyObj?["content"]?.ToString() ?? string.Empty;
                             var segments = new List<HubSegmentDto>();
                             var imageSegments = await ExtractHostedContentImagesAsync(mo["hostedContents"] as JArray, rawMid, ct).ConfigureAwait(false);
-                            string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
+                            var (attMedia, resolvedAttKeys) = await ExtractAttachmentMediaAsync(
+                                mo["attachments"] as JArray,
+                                mo["attachmentContents"] as JArray,
+                                rawMid,
+                                ct).ConfigureAwait(false);
+                            if (attMedia.Count > 0) imageSegments.AddRange(attMedia);
+                            string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, resolvedAttKeys);
                             if (imageSegments.Count > 0 && string.Equals(text.Trim(), "[image]", StringComparison.OrdinalIgnoreCase))
                             {
                                 text = string.Empty;
@@ -1454,7 +1666,7 @@ namespace AnnaHub.Core.Adapters.Teams
                                     string title = _chatTitles.TryGetValue(chatId, out var ctTitle)
                                         ? ctTitle
                                         : (isOneOnOne && !isSelf ? senderName : chatId);
-                                    string preview = dto.Segments.FirstOrDefault()?.Text ?? (imageSegments.Count > 0 ? "[image]" : string.Empty);
+                                    string preview = BuildTeamsPreviewText(dto.Segments);
                                     if (!isOneOnOne && !string.IsNullOrWhiteSpace(preview) && !string.IsNullOrWhiteSpace(senderName))
                                     {
                                         preview = $"{senderName}: {preview}";

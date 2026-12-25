@@ -86,6 +86,29 @@
 
 若未設定此步驟，入站圖片仍會安全顯示為 `[image]` 文字。
 
+### （選配）接收 Teams 附件檔案／圖片（`attachments` / `attachmentContents`）
+
+Teams 有兩種傳圖方式：
+- **貼上截圖／內嵌圖片**：放在 `body.content` 的 `<img src="../hostedContents/.../$value">` 與 `hostedContents[]`，上方流程已可直接顯示。
+- **迴紋針／拖放上傳的圖片或檔案**：Teams 會把檔案傳到發送者的 **OneDrive for Business / SharePoint**（例如 `/Microsoft Teams Chat Files/Anna_TD_SSR4+.png`），訊息 JSON 只會留 `attachments[].contentType = "reference"` 與需要 M365 OAuth 驗證的 `contentUrl`，**不會**出現在 `hostedContents[]`；AnnaHub 無法直接無憑證抓 `sharepoint.com` 網址，所以未帶內容前會顯示 `[attachment: 檔名]`。
+
+`TeamsHubAdapter` 已支援自動讀取附件內容（支援 `attachments[]` 內嵌欄位或額外 `attachmentContents[]` 陣列，同時相容 `contentBytes`、`$content` 以及 Power Automate 的 `content: { "$content-type", "$content" }` 結構）：
+- **圖片**：轉存 `/media/` 並顯示為圖片氣泡，自動移除重複的 `[attachment: 檔名]` 文字。
+- **非圖片檔案**：轉存 `/media/` 並顯示為可下載檔案卡片。
+
+在 Power Automate（`teams-fetch-inbox-realtime.zip`）中可透過標準免費連接器抓取位元組（免 Premium 授權）：
+1. 判斷條件改為同時檢查 `contains(body.content, '<img')` 與 `greater(length(body('获取单条消息')?['attachments']), 0)`。
+2. 針對 `attachments[]` 中 `contentType == 'reference'` 且有 `name`／`contentUrl` 的項目：
+   - **自己發送的附件**：使用 **`OneDrive for Business → 使用路径获取文件内容`**，路徑 `/Microsoft Teams Chat Files/@{item()?['name']}`。
+   - **同事發送的附件**：使用 **`SharePoint → 向 SharePoint 发送 HTTP 请求`**（或 `Get file content using path`），依 `contentUrl` 指向對方的個人 SharePoint 站點讀取 `$value`。
+3. 將抓到的項目追加進陣列變數 `attOut`：
+   ```json
+   { "id": "@{item()?['id']}", "name": "@{item()?['name']}", "content": "@{body('使用路径获取文件内容')}" }
+   ```
+4. 寫入 `/AnnaTeamsBridge/inbox/` 時用 `setProperty(..., 'attachmentContents', variables('attOut'))` 一併附帶即可。
+
+> **注意**：Teams 連接器的「发送 Microsoft Graph HTTP 请求」僅開放 `/teams`、`/me`、`/users` 白名單，**不支援** `/shares/{id}/driveItem/content`，請改用原生 OneDrive for Business / SharePoint 連接器。
+
 ### （選配）同步 Teams 聯絡人頭像（`avatars/`）
 
 `TeamsHubAdapter` 已支援自動讀取 `/AnnaTeamsBridge/avatars/` 內的使用者頭像並存入永久頭像區（`avatar_*`）：

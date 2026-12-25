@@ -838,22 +838,6 @@ namespace AnnaHub.Core.Hub
                 {
                     sb.Append(seg.Text.Trim());
                 }
-                else if (string.Equals(seg.Type, "image", StringComparison.OrdinalIgnoreCase))
-                {
-                    sb.Append("[image]");
-                }
-                else if (string.Equals(seg.Type, "video", StringComparison.OrdinalIgnoreCase))
-                {
-                    sb.Append("[video]");
-                }
-                else if (string.Equals(seg.Type, "audio", StringComparison.OrdinalIgnoreCase))
-                {
-                    sb.Append("[audio]");
-                }
-                else if (string.Equals(seg.Type, "file", StringComparison.OrdinalIgnoreCase))
-                {
-                    sb.Append("[file]");
-                }
             }
             return sb.ToString().Trim();
         }
