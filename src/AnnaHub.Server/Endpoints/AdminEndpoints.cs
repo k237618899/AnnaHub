@@ -583,7 +583,8 @@ namespace AnnaHub.Server.Endpoints
                         : remoteOrDir.Contains(':');
                     bool useWebhookSend = root.TryGetProperty("useWebhookSend", out var uws) && uws.GetBoolean();
                     string? sendWebhookUrl = root.TryGetProperty("sendWebhookUrl", out var swu) ? swu.GetString() : null;
-                    return new TeamsHubAdapter(remoteOrDir, useRclone, repository, mediaStore, useWebhookSend, sendWebhookUrl);
+                    string? fetchFileWebhookUrl = root.TryGetProperty("fetchFileWebhookUrl", out var ffw) ? ffw.GetString() : null;
+                    return new TeamsHubAdapter(remoteOrDir, useRclone, repository, mediaStore, useWebhookSend, sendWebhookUrl, fetchFileWebhookUrl: fetchFileWebhookUrl);
                 }
                 case "telegram":
                 {

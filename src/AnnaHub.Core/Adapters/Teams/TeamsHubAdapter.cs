@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -56,13 +57,26 @@ namespace AnnaHub.Core.Adapters.Teams
             [314] = "🧐", [317] = "🫥", [318] = "🥹", [319] = "🫠", [320] = "🫣", [324] = "🫠", [326] = "🤐"
         };
 
+        private const long MaxOutgoingWebhookFileBytes = 15L * 1024 * 1024;
+        private sealed record TeamsReferenceAttachment(
+            string FileName,
+            string ContentUrl,
+            string MimeType,
+            string ChatId,
+            string MessageId,
+            string AttachmentId);
+
         private readonly string _bridgeRoot;
         private readonly bool _useRclone;
         private readonly IHubRepository _repository;
         private readonly IHubMediaStore? _mediaStore;
         private readonly bool _useWebhookSend;
         private readonly string? _sendWebhookUrl;
+        private readonly string? _fetchFileWebhookUrl;
         private readonly HttpClient _httpClient;
+        private readonly ConcurrentDictionary<string, TeamsReferenceAttachment> _referenceAttachments = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, string> _resolvedFileUrls = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, Task<string?>> _inFlightFileResolves = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _msgModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _avatarModtimes = new(StringComparer.Ordinal);
         private readonly Dictionary<string, string> _avatarUrls = new(StringComparer.OrdinalIgnoreCase);
@@ -84,7 +98,8 @@ namespace AnnaHub.Core.Adapters.Teams
             IHubMediaStore? mediaStore = null,
             bool useWebhookSend = false,
             string? sendWebhookUrl = null,
-            HttpClient? httpClient = null)
+            HttpClient? httpClient = null,
+            string? fetchFileWebhookUrl = null)
         {
             _bridgeRoot = bridgeRoot ?? throw new ArgumentNullException(nameof(bridgeRoot));
             _useRclone = useRclone;
@@ -92,6 +107,7 @@ namespace AnnaHub.Core.Adapters.Teams
             _mediaStore = mediaStore;
             _useWebhookSend = useWebhookSend;
             _sendWebhookUrl = string.IsNullOrWhiteSpace(sendWebhookUrl) ? null : sendWebhookUrl.Trim();
+            _fetchFileWebhookUrl = string.IsNullOrWhiteSpace(fetchFileWebhookUrl) ? null : fetchFileWebhookUrl.Trim();
             _httpClient = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         }
 
@@ -180,10 +196,44 @@ namespace AnnaHub.Core.Adapters.Teams
                 ["createdAt"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
             };
 
+            if (_useWebhookSend && !string.IsNullOrEmpty(_sendWebhookUrl))
+            {
+                var nonImageFile = segments.FirstOrDefault(s =>
+                    s != null &&
+                    string.Equals(s.Type, "file", StringComparison.OrdinalIgnoreCase) &&
+                    !(s.MimeType ?? InferMimeFromFileName(s.FileName) ?? InferMimeFromFileName(s.Url) ?? string.Empty)
+                        .StartsWith("image/", StringComparison.OrdinalIgnoreCase));
+                if (nonImageFile != null)
+                {
+                    var resolution = await LocalOutgoingMediaResolver.ResolveAsync(nonImageFile, _mediaStore, ct: ct).ConfigureAwait(false);
+                    if (resolution.Kind is OutgoingMediaKind.LocalBytes or OutgoingMediaKind.Base64Bytes && resolution.Media != null)
+                    {
+                        if (resolution.Media.Data.Length > 0 && resolution.Media.Data.Length <= MaxOutgoingWebhookFileBytes)
+                        {
+                            string safeName = SanitizeOutgoingFileName(nonImageFile.FileName);
+                            string mime = !string.IsNullOrWhiteSpace(resolution.Media.MimeType)
+                                ? resolution.Media.MimeType
+                                : (nonImageFile.MimeType ?? InferMimeFromFileName(safeName) ?? "application/octet-stream");
+                            outboxItem["fileName"] = $"{DateTime.UtcNow:HHmmss}_{safeName}";
+                            outboxItem["mimeType"] = mime;
+                            outboxItem["fileBase64"] = Convert.ToBase64String(resolution.Media.Data);
+                        }
+                        else if (resolution.Media.Data.Length > MaxOutgoingWebhookFileBytes)
+                        {
+                            Console.WriteLine($"[Teams] outgoing file exceeds 15 MB webhook cap: {nonImageFile.FileName} ({resolution.Media.Data.Length} bytes)");
+                            outboxItem["graphBody"] = BuildGraphBody(new[]
+                            {
+                                new HubSegmentDto { Type = "text", Text = $"[檔案過大 (>15MB): {nonImageFile.FileName ?? "file"}]" }
+                            });
+                        }
+                    }
+                }
+            }
+
             string json = outboxItem.ToString(Formatting.None);
             if (_useWebhookSend && !string.IsNullOrEmpty(_sendWebhookUrl))
             {
-                await SendViaWebhookAsync(json, ct).ConfigureAwait(false);
+                await PostWebhookAsync(_sendWebhookUrl!, json, "send", ct).ConfigureAwait(false);
             }
             else
             {
@@ -427,6 +477,164 @@ namespace AnnaHub.Core.Adapters.Teams
                     if (lines.Count >= 16) break;
                 }
             }
+        }
+
+        public Task<string?> ResolveFileUrlAsync(string chatId, string fileId, CancellationToken ct = default)
+        {
+            if (string.IsNullOrWhiteSpace(fileId)) return Task.FromResult<string?>(null);
+            if (_resolvedFileUrls.TryGetValue(fileId, out var cached) && !string.IsNullOrWhiteSpace(cached))
+            {
+                if (_mediaStore is not MediaProxyService mp || mp.CachedFileExists(cached))
+                {
+                    return Task.FromResult<string?>(cached);
+                }
+                _resolvedFileUrls.TryRemove(fileId, out _);
+            }
+            if (!_referenceAttachments.TryGetValue(fileId, out var info))
+            {
+                return Task.FromResult<string?>(null);
+            }
+            if (string.IsNullOrWhiteSpace(_fetchFileWebhookUrl) || _mediaStore is not MediaProxyService proxy)
+            {
+                return Task.FromResult<string?>(null);
+            }
+
+            return _inFlightFileResolves.GetOrAdd(fileId, _ => ResolveFileUrlCoreAsync(fileId, info, proxy, ct));
+        }
+
+        private async Task<string?> ResolveFileUrlCoreAsync(string fileId, TeamsReferenceAttachment info, MediaProxyService proxy, CancellationToken ct)
+        {
+            string requestId = $"f_{Guid.NewGuid():N}";
+            string binRel = $"files/{requestId}.bin";
+            string errRel = $"files/{requestId}.err";
+            try
+            {
+                var payload = new JObject
+                {
+                    ["requestId"] = requestId,
+                    ["chatId"] = StripPrefix(info.ChatId),
+                    ["messageId"] = info.MessageId,
+                    ["attachmentId"] = info.AttachmentId,
+                    ["fileName"] = info.FileName,
+                    ["contentUrl"] = info.ContentUrl
+                };
+
+                await PostWebhookAsync(_fetchFileWebhookUrl!, payload.ToString(Formatting.None), "fetch_file", ct).ConfigureAwait(false);
+
+                var deadline = DateTimeOffset.UtcNow.AddSeconds(45);
+                while (DateTimeOffset.UtcNow < deadline && !ct.IsCancellationRequested)
+                {
+                    await Task.Delay(500, ct).ConfigureAwait(false);
+                    if (await BridgeFileExistsAsync(errRel, ct).ConfigureAwait(false))
+                    {
+                        return null;
+                    }
+
+                    byte[]? bytes = await ReadBridgeBytesAsync(binRel, ct).ConfigureAwait(false);
+                    if (bytes != null && bytes.Length > 0)
+                    {
+                        string safeName = SanitizeOutgoingFileName(info.FileName);
+                        string mime = string.IsNullOrWhiteSpace(info.MimeType) ? "application/octet-stream" : info.MimeType;
+                        await using var ms = new MemoryStream(bytes);
+                        var (_, url) = await proxy.SaveUploadAsync(ms, safeName, mime, ct, persistent: false).ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(url))
+                        {
+                            _resolvedFileUrls[fileId] = url;
+                            return url;
+                        }
+                        return null;
+                    }
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Teams] ResolveFileUrlAsync failed ({info.FileName}): {ex.Message}");
+                return null;
+            }
+            finally
+            {
+                _inFlightFileResolves.TryRemove(fileId, out _);
+                try { await DeleteBridgeFileAsync("files", $"{requestId}.bin", CancellationToken.None).ConfigureAwait(false); } catch { }
+                try { await DeleteBridgeFileAsync("files", $"{requestId}.err", CancellationToken.None).ConfigureAwait(false); } catch { }
+            }
+        }
+
+        private (List<HubSegmentDto> Files, HashSet<string> HandledKeys) ExtractPendingReferenceFileSegments(
+            JArray? attachments,
+            HashSet<string> alreadyResolvedKeys,
+            string chatId,
+            string rawMid)
+        {
+            var files = new List<HubSegmentDto>();
+            var handled = new HashSet<string>(alreadyResolvedKeys, StringComparer.OrdinalIgnoreCase);
+            if (attachments == null || attachments.Count == 0) return (files, handled);
+
+            foreach (var tok in attachments)
+            {
+                if (tok is not JObject att) continue;
+                string? attId = att["id"]?.Value<string>();
+                string? name = att["name"]?.Value<string>();
+                string? contentUrl = att["contentUrl"]?.Value<string>();
+                string? contentType = att["contentType"]?.Value<string>();
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                if ((!string.IsNullOrWhiteSpace(attId) && handled.Contains(attId!)) || handled.Contains(name!)) continue;
+
+                bool isRef = string.Equals(contentType, "reference", StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrWhiteSpace(contentUrl) && string.IsNullOrWhiteSpace(att["content"]?.ToString()));
+                if (!isRef) continue;
+
+                string mime = InferMimeFromFileName(name) ?? "application/octet-stream";
+                // Keep image attachments on the existing inline/loading-card pipeline.
+                if (mime.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
+
+                string idToken = SafeFileNameRegex.Replace(!string.IsNullOrWhiteSpace(attId) ? attId! : name!, "_");
+                string fileId = $"teamsref:{rawMid}:{idToken}";
+                if (!string.IsNullOrWhiteSpace(contentUrl))
+                {
+                    _referenceAttachments[fileId] = new TeamsReferenceAttachment(
+                        FileName: name!,
+                        ContentUrl: contentUrl!,
+                        MimeType: mime,
+                        ChatId: chatId,
+                        MessageId: rawMid,
+                        AttachmentId: attId ?? string.Empty);
+                }
+
+                files.Add(new HubSegmentDto
+                {
+                    Type = "file",
+                    FileId = fileId,
+                    FileName = name,
+                    MimeType = mime,
+                    Url = string.Empty
+                });
+                if (!string.IsNullOrWhiteSpace(attId)) handled.Add(attId!);
+                handled.Add(name!);
+            }
+
+            return (files, handled);
+        }
+
+        private static string SanitizeOutgoingFileName(string? rawName)
+        {
+            var baseName = Path.GetFileName((rawName ?? "file.bin").Trim());
+            if (string.IsNullOrWhiteSpace(baseName)) baseName = "file.bin";
+            var invalid = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(baseName.Length);
+            foreach (var ch in baseName)
+            {
+                sb.Append(Array.IndexOf(invalid, ch) >= 0 || ch == '#' || ch == '%' || ch == '&' ? '_' : ch);
+            }
+            var cleaned = sb.ToString().Trim();
+            if (string.IsNullOrWhiteSpace(cleaned)) return "file.bin";
+            if (cleaned.Length > 120)
+            {
+                var ext = Path.GetExtension(cleaned);
+                if (ext.Length > 16) ext = ext.Substring(0, 16);
+                cleaned = cleaned.Substring(0, 120 - ext.Length) + ext;
+            }
+            return cleaned;
         }
 
         public async Task<(List<HubSegmentDto> Media, HashSet<string> ResolvedKeys)> ExtractAttachmentMediaAsync(
@@ -1062,7 +1270,12 @@ namespace AnnaHub.Core.Adapters.Teams
                             rawMid,
                             ct).ConfigureAwait(false);
                         if (attMedia.Count > 0) imageSegments.AddRange(attMedia);
-                        string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, resolvedAttKeys);
+                        var (pendingFiles, handledAttKeys) = ExtractPendingReferenceFileSegments(
+                            mo["attachments"] as JArray,
+                            resolvedAttKeys,
+                            chatId,
+                            rawMid);
+                        string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, handledAttKeys);
                         text = StripLoadedImagePlaceholders(text, imageSegments.Count);
                         if (!string.IsNullOrWhiteSpace(text))
                         {
@@ -1071,6 +1284,10 @@ namespace AnnaHub.Core.Adapters.Teams
                         if (imageSegments.Count > 0)
                         {
                             segments.AddRange(imageSegments);
+                        }
+                        if (pendingFiles.Count > 0)
+                        {
+                            segments.AddRange(pendingFiles);
                         }
                         if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
                         {
@@ -1746,10 +1963,16 @@ namespace AnnaHub.Core.Adapters.Teams
                                 rawMid,
                                 ct).ConfigureAwait(false);
                             if (attMedia.Count > 0) imageSegments.AddRange(attMedia);
-                            string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, resolvedAttKeys);
+                            var (pendingFiles, handledAttKeys) = ExtractPendingReferenceFileSegments(
+                                mo["attachments"] as JArray,
+                                resolvedAttKeys,
+                                chatId,
+                                rawMid);
+                            string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray, handledAttKeys);
                             text = StripLoadedImagePlaceholders(text, imageSegments.Count);
                             if (!string.IsNullOrWhiteSpace(text)) segments.Add(new HubSegmentDto { Type = "text", Text = text });
                             if (imageSegments.Count > 0) segments.AddRange(imageSegments);
+                            if (pendingFiles.Count > 0) segments.AddRange(pendingFiles);
                             if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
                             {
                                 var sysLabel = FormatTeamsSystemEvent(mo);
@@ -1905,18 +2128,83 @@ namespace AnnaHub.Core.Adapters.Teams
             }
         }
 
-        private async Task SendViaWebhookAsync(string json, CancellationToken ct)
+        private async Task<bool> BridgeFileExistsAsync(string relPath, CancellationToken ct)
+        {
+            if (!_useRclone)
+            {
+                return File.Exists(Path.Combine(_bridgeRoot, relPath));
+            }
+            string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{relPath.TrimStart('/')}";
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "rclone",
+                ArgumentList = { "--disable-http2", "lsf", remoteTarget },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            });
+            if (proc == null) return false;
+            try
+            {
+                string stdout = await proc.StandardOutput.ReadToEndAsync(timeoutCts.Token).ConfigureAwait(false);
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(stdout);
+            }
+            catch
+            {
+                try { proc.Kill(true); } catch { }
+                return false;
+            }
+        }
+
+        private async Task<byte[]?> ReadBridgeBytesAsync(string relPath, CancellationToken ct)
+        {
+            if (!_useRclone)
+            {
+                string full = Path.Combine(_bridgeRoot, relPath);
+                if (!File.Exists(full)) return null;
+                try { return await File.ReadAllBytesAsync(full, ct).ConfigureAwait(false); } catch { return null; }
+            }
+            string remoteTarget = $"{_bridgeRoot.TrimEnd('/')}/{relPath.TrimStart('/')}";
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(30));
+            using var proc = Process.Start(new ProcessStartInfo
+            {
+                FileName = "rclone",
+                ArgumentList = { "--disable-http2", "cat", remoteTarget },
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            });
+            if (proc == null) return null;
+            try
+            {
+                using var ms = new MemoryStream();
+                await proc.StandardOutput.BaseStream.CopyToAsync(ms, timeoutCts.Token).ConfigureAwait(false);
+                await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+                return proc.ExitCode == 0 && ms.Length > 0 ? ms.ToArray() : null;
+            }
+            catch
+            {
+                try { proc.Kill(true); } catch { }
+                return null;
+            }
+        }
+
+        private async Task PostWebhookAsync(string webhookUrl, string json, string label, CancellationToken ct)
         {
             var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             using var content = new StringContent(json, utf8NoBom, "application/json");
-            using var resp = await _httpClient.PostAsync(_sendWebhookUrl!, content, ct).ConfigureAwait(false);
+            using var resp = await _httpClient.PostAsync(webhookUrl, content, ct).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode)
             {
                 string body = string.Empty;
                 try { body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false); } catch { }
-                string host = Uri.TryCreate(_sendWebhookUrl, UriKind.Absolute, out var uri) ? uri.Host : "webhook";
+                string host = Uri.TryCreate(webhookUrl, UriKind.Absolute, out var uri) ? uri.Host : "webhook";
                 throw new InvalidOperationException(
-                    $"[Teams] webhook send failed ({host}): HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}{(string.IsNullOrWhiteSpace(body) ? string.Empty : " - " + body)}");
+                    $"[Teams] webhook {label} failed ({host}): HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}{(string.IsNullOrWhiteSpace(body) ? string.Empty : " - " + body)}");
             }
         }
 

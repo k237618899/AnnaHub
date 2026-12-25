@@ -254,6 +254,136 @@ namespace AnnaHub.Tests
         }
 
         [Fact]
+        public async Task ResolveFileUrlAsync_CallsFetchWebhookAndCachesResolvedMedia()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-fetchfile-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempDir, "files"));
+                var media = new MediaProxyService(tempDir, "test-secret");
+                const string fetchUrl = "https://example.powerplatform.com/workflows/fetch/triggers/manual/paths/invoke?sig=secret";
+                byte[] pdfBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nfetched on demand\n");
+
+                using var handler = new FileWritingHttpHandler(tempDir, pdfBytes);
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: media,
+                    httpClient: httpClient,
+                    fetchFileWebhookUrl: fetchUrl);
+
+                // Seed a pending reference attachment through the private helper? Use ExtractPendingReferenceFileSegments via reflection-free approach:
+                // Actually write an inbox json file and run PollInboxAsync? Even simpler: call internal/public via reflection!
+                var method = typeof(TeamsHubAdapter).GetMethod("ExtractPendingReferenceFileSegments", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                Assert.NotNull(method);
+                var atts = new JArray
+                {
+                    new JObject
+                    {
+                        ["id"] = "att-pdf-1",
+                        ["contentType"] = "reference",
+                        ["name"] = "spec.pdf",
+                        ["contentUrl"] = "https://tenant-my.sharepoint.com/personal/alice/Documents/spec.pdf"
+                    }
+                };
+                var tuple = ((List<HubSegmentDto> Files, HashSet<string> HandledKeys))method!.Invoke(
+                    adapter,
+                    new object[] { atts, new HashSet<string>(StringComparer.OrdinalIgnoreCase), "teams:19:chat@thread.v2", "m-42" })!;
+
+                Assert.Single(tuple.Files);
+                string fileId = tuple.Files[0].FileId!;
+                Assert.Equal(string.Empty, tuple.Files[0].Url);
+
+                string? url1 = await adapter.ResolveFileUrlAsync("teams:19:chat@thread.v2", fileId, CancellationToken.None);
+                string? url2 = await adapter.ResolveFileUrlAsync("teams:19:chat@thread.v2", fileId, CancellationToken.None);
+
+                Assert.NotNull(url1);
+                Assert.Contains("/media/", url1!);
+                Assert.Equal(url1, url2);
+                Assert.Equal(1, handler.CallCount);
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        private sealed class FileWritingHttpHandler : HttpMessageHandler
+        {
+            private readonly string _bridgeRoot;
+            private readonly byte[] _fileBytes;
+            public int CallCount { get; private set; }
+
+            public FileWritingHttpHandler(string bridgeRoot, byte[] fileBytes)
+            {
+                _bridgeRoot = bridgeRoot;
+                _fileBytes = fileBytes;
+            }
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                CallCount++;
+                string body = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : "{}";
+                var obj = JObject.Parse(body);
+                string reqId = obj["requestId"]?.Value<string>() ?? "unknown";
+                string outPath = Path.Combine(_bridgeRoot, "files", $"{reqId}.bin");
+                await File.WriteAllBytesAsync(outPath, _fileBytes, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.Accepted);
+            }
+        }
+
+        [Fact]
+        public async Task SendMessageAsync_NonImageFileSegment_PostsFileBase64ToWebhook()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-fileout-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                byte[] pdfBytes = Encoding.UTF8.GetBytes("%PDF-1.4\nhello teams\n");
+                var media = new MediaProxyService(tempDir, "test-secret");
+                string url;
+                await using (var ms = new MemoryStream(pdfBytes))
+                {
+                    (_, url) = await media.SaveUploadAsync(ms, "report.pdf", "application/pdf");
+                }
+
+                const string webhookUrl = "https://example.powerplatform.com/workflows/abc/triggers/manual/paths/invoke?sig=secret";
+                using var handler = new CapturingHttpHandler(HttpStatusCode.Accepted);
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: media,
+                    useWebhookSend: true,
+                    sendWebhookUrl: webhookUrl,
+                    httpClient: httpClient);
+
+                await adapter.SendMessageAsync(
+                    "teams:19:chat-pdf@unq.gbl.spaces",
+                    new List<HubSegmentDto> { new() { Type = "file", Url = url, FileName = "../bad#report.pdf", MimeType = "application/pdf" } },
+                    clientMsgId: "cli-pdf");
+
+                Assert.Equal(1, handler.CallCount);
+                var payload = JObject.Parse(handler.LastBody!);
+                Assert.EndsWith("_bad_report.pdf", payload["fileName"]?.Value<string>());
+                Assert.Equal("application/pdf", payload["mimeType"]?.Value<string>());
+                Assert.Equal(Convert.ToBase64String(pdfBytes), payload["fileBase64"]?.Value<string>());
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
         public async Task SendMessageAsync_ImageFileSegment_SendsAsHostedContentInlineImage()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-imgfile-" + Guid.NewGuid().ToString("N"));

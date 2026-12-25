@@ -517,7 +517,12 @@
             <div id="teamsWebhookWrap" class="hidden">
               <label class="field-label" for="teamsSendWebhookUrl">Send Webhook URL</label>
               <input id="teamsSendWebhookUrl" type="password" placeholder="https://...powerplatform.com/...&sig=..." oninput="syncFormToJson()" />
-              <div class="field-hint">Stored encrypted. Receives JSON { chatId, clientMsgId, text, graphBody }.</div>
+              <div class="field-hint">Stored encrypted. Receives JSON { chatId, clientMsgId, text, graphBody, fileName?, fileBase64? }.</div>
+            </div>
+            <div>
+              <label class="field-label" for="teamsFetchFileWebhookUrl">File Fetch Webhook URL (optional)</label>
+              <input id="teamsFetchFileWebhookUrl" type="password" placeholder="https://...powerplatform.com/...&sig=..." oninput="syncFormToJson()" />
+              <div class="field-hint">Stored encrypted. Used for on-demand non-image attachment downloads via <code>file.resolve</code>.</div>
             </div>
           </div>
         </div>
@@ -745,6 +750,7 @@
         const mode = document.getElementById('teamsMode').value;
         const useWebhookSend = document.getElementById('teamsUseWebhookSend').checked;
         const sendWebhookUrl = document.getElementById('teamsSendWebhookUrl').value.trim();
+        const fetchFileWebhookUrl = document.getElementById('teamsFetchFileWebhookUrl').value.trim();
         const cfg = mode === 'sftp_docker'
           ? {
               useRclone: false,
@@ -767,6 +773,9 @@
         cfg.useWebhookSend = useWebhookSend;
         if (sendWebhookUrl) {
           cfg.sendWebhookUrl = sendWebhookUrl;
+        }
+        if (fetchFileWebhookUrl) {
+          cfg.fetchFileWebhookUrl = fetchFileWebhookUrl;
         }
         return cfg;
       }
@@ -810,6 +819,7 @@
         document.getElementById('teamsBridgeDir').value = cfg.bridgeDir || '';
         document.getElementById('teamsUseWebhookSend').checked = !!cfg.useWebhookSend;
         document.getElementById('teamsSendWebhookUrl').value = cfg.sendWebhookUrl || '';
+        document.getElementById('teamsFetchFileWebhookUrl').value = cfg.fetchFileWebhookUrl || '';
         updateTeamsModeUi();
         updateTeamsSendModeUi();
       } else if (platform === 'whatsapp') {

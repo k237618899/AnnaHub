@@ -17,7 +17,8 @@
 | **即時抓取訊息**（事件驅動） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | 使用 `在添加新的聊天消息时` 觸發；`应用到每一个` 已設並行度 `1` |
 | **定時抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；模板已補齊兩層 `Foreach` **並行度 = `1`** 防止變數競爭 |
 | **同步聯絡人頭像** | [power-automate/teams-avatar-sync.zip](power-automate/teams-avatar-sync.zip) | 使用 `Office 365 Users → 获取用户照片 (V2)`（Teams 連接器不開放 `/users/{id}/photo/$value`），建議每 12–24 小時跑一次 |
-| **Webhook 加速發送**（推薦） | [power-automate/teams-send-webhook.zip](power-automate/teams-send-webhook.zip) | 匯入後保留 `manual` + `Do_Not_Remove_FlowIL` 觸發器，將產生的 HTTPS URL 貼回 `/setup/` 並切換 `Send Mode: Webhook (Fast)` |
+| **按需下載非圖片附件 Webhook**（`file.resolve`） | [power-automate/teams-fetch-file-webhook.zip](power-automate/teams-fetch-file-webhook.zip) | 保留 `TeamsWebhook` 免 Premium；點開 PDF／ZIP 等附件卡片時才從 SharePoint 抓進 `/AnnaTeamsBridge/files/{requestId}.bin`（失敗寫 `.err` 快速失敗） |
+| **Webhook 加速發送＋附件上傳**（推薦） | [power-automate/teams-send-webhook.zip](power-automate/teams-send-webhook.zip) | 匯入後保留 `manual` + `Do_Not_Remove_FlowIL` 觸發器；帶 `fileName`/`fileBase64`（上限 15 MB）時自動經 `OneDrive for Business` 上傳並附掛 `reference` 附件，否則沿用 `graphBody` 發送 |
 | **OneDrive Outbox 發送**（備用） | [power-automate/teams-send-onedrive.zip](power-automate/teams-send-onedrive.zip) | 匯入後**務必重新選擇**自己的 `/AnnaTeamsBridge/outbox` 資料夾 |
 
 > **安全提醒**：`teams-send-webhook.zip` 匯入並儲存後產生的 URL 含有 `sig=...` 密鑰，切勿貼到公開群組或提交至 Git。
