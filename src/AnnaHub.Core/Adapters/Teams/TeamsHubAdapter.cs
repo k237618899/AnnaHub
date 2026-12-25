@@ -791,12 +791,27 @@ namespace AnnaHub.Core.Adapters.Teams
             var resolved = new List<HubSegmentDto>(segments.Count);
             foreach (var seg in segments)
             {
-                if (seg != null && seg.Type == "image")
+                if (seg == null) continue;
+                bool isFileSegment = string.Equals(seg.Type, "file", StringComparison.OrdinalIgnoreCase);
+                string? inferredFileMime = isFileSegment ? (seg.MimeType ?? InferMimeFromFileName(seg.FileName) ?? InferMimeFromFileName(seg.Url)) : null;
+                bool isImageFileSegment = isFileSegment && !string.IsNullOrWhiteSpace(inferredFileMime) && inferredFileMime!.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+
+                if (string.Equals(seg.Type, "image", StringComparison.OrdinalIgnoreCase) || isImageFileSegment)
                 {
-                    var resolution = await LocalOutgoingMediaResolver.ResolveAsync(seg, _mediaStore, ct: ct).ConfigureAwait(false);
+                    var resolveTarget = isImageFileSegment
+                        ? new HubSegmentDto
+                        {
+                            Type = "image",
+                            Url = seg.Url,
+                            FileId = seg.FileId,
+                            FileName = seg.FileName,
+                            MimeType = inferredFileMime
+                        }
+                        : seg;
+                    var resolution = await LocalOutgoingMediaResolver.ResolveAsync(resolveTarget, _mediaStore, ct: ct).ConfigureAwait(false);
                     if (resolution.Kind is OutgoingMediaKind.LocalBytes or OutgoingMediaKind.Base64Bytes && resolution.Media != null)
                     {
-                        var (imgBytes, imgMime) = await NormalizeTeamsImageAsync(resolution.Media.Data, resolution.Media.MimeType ?? seg.MimeType ?? "image/png", ct).ConfigureAwait(false);
+                        var (imgBytes, imgMime) = await NormalizeTeamsImageAsync(resolution.Media.Data, resolution.Media.MimeType ?? inferredFileMime ?? seg.MimeType ?? "image/png", ct).ConfigureAwait(false);
                         resolved.Add(new HubSegmentDto
                         {
                             Type = "image",
@@ -814,7 +829,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             if (resp.IsSuccessStatusCode)
                             {
                                 byte[] bytes = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-                                string mime = resp.Content.Headers.ContentType?.MediaType ?? seg.MimeType ?? "image/png";
+                                string mime = resp.Content.Headers.ContentType?.MediaType ?? inferredFileMime ?? seg.MimeType ?? "image/png";
                                 var (imgBytes, imgMime) = await NormalizeTeamsImageAsync(bytes, mime, ct).ConfigureAwait(false);
                                 resolved.Add(new HubSegmentDto
                                 {
@@ -830,12 +845,24 @@ namespace AnnaHub.Core.Adapters.Teams
                             Console.WriteLine($"[Teams] failed downloading outgoing image: {ex.Message}");
                         }
 
-                        resolved.Add(new HubSegmentDto { Type = "text", Text = "[圖片]" });
+                        resolved.Add(new HubSegmentDto { Type = "text", Text = isImageFileSegment && !string.IsNullOrWhiteSpace(seg.FileName) ? $"[圖片: {seg.FileName}]" : "[圖片]" });
+                        continue;
+                    }
+
+                    if (isImageFileSegment)
+                    {
+                        resolved.Add(new HubSegmentDto { Type = "text", Text = !string.IsNullOrWhiteSpace(seg.FileName) ? $"[圖片: {seg.FileName}]" : "[圖片]" });
                         continue;
                     }
                 }
+                else if (isFileSegment)
+                {
+                    var label = !string.IsNullOrWhiteSpace(seg.FileName) ? $"[檔案: {seg.FileName}]" : "[檔案]";
+                    resolved.Add(new HubSegmentDto { Type = "text", Text = label });
+                    continue;
+                }
 
-                resolved.Add(seg!);
+                resolved.Add(seg);
             }
 
             return BuildGraphBody(resolved);

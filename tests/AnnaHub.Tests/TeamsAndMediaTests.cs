@@ -254,6 +254,53 @@ namespace AnnaHub.Tests
         }
 
         [Fact]
+        public async Task SendMessageAsync_ImageFileSegment_SendsAsHostedContentInlineImage()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-imgfile-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                byte[] pngBytes = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04 };
+                var media = new MediaProxyService(tempDir, "test-secret");
+                string url;
+                await using (var ms = new MemoryStream(pngBytes))
+                {
+                    (_, url) = await media.SaveUploadAsync(ms, "Screenshot.png", "image/png");
+                }
+
+                const string webhookUrl = "https://example.powerplatform.com/workflows/abc/triggers/manual/paths/invoke?sig=secret";
+                using var handler = new CapturingHttpHandler(HttpStatusCode.Accepted);
+                using var httpClient = new HttpClient(handler);
+                var adapter = new TeamsHubAdapter(
+                    tempDir,
+                    useRclone: false,
+                    new NoOpTeamsRepo(),
+                    mediaStore: media,
+                    useWebhookSend: true,
+                    sendWebhookUrl: webhookUrl,
+                    httpClient: httpClient);
+
+                await adapter.SendMessageAsync(
+                    "teams:19:chat-img@unq.gbl.spaces",
+                    new List<HubSegmentDto> { new() { Type = "file", Url = url, FileName = "Screenshot.png" } },
+                    clientMsgId: "cli-imgfile");
+
+                Assert.Equal(1, handler.CallCount);
+                var payload = JObject.Parse(handler.LastBody!);
+                var hosted = payload["graphBody"]?["hostedContents"] as JArray;
+                Assert.NotNull(hosted);
+                Assert.Single(hosted!);
+                Assert.Equal(Convert.ToBase64String(pngBytes), hosted![0]["contentBytes"]?.Value<string>());
+            }
+            finally
+            {
+                if (Directory.Exists(tempDir))
+                {
+                    Directory.Delete(tempDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
         public async Task SendMessageAsync_WhenUseWebhookSendEnabled_PostsToWebhookAndSkipsOutbox()
         {
             string tempDir = Path.Combine(Path.GetTempPath(), "annahub-teams-wh-" + Guid.NewGuid().ToString("N"));
