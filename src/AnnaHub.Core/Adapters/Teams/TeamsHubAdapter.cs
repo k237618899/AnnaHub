@@ -68,6 +68,7 @@ namespace AnnaHub.Core.Adapters.Teams
         private readonly Dictionary<string, string> _avatarUrls = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, string> _chatTitles = new(StringComparer.Ordinal);
         private readonly HashSet<string> _seenMessageKeys = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _pendingInboxDeletes = new(StringComparer.Ordinal);
         private readonly HashSet<string> _selfNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly SemaphoreSlim _pollLock = new(1, 1);
         private readonly SemaphoreSlim _inboxLock = new(1, 1);
@@ -403,7 +404,9 @@ namespace AnnaHub.Core.Adapters.Teams
                 string? b64 = item["contentBytes"]?.Value<string>() ?? item["$content"]?.Value<string>();
                 if (string.IsNullOrWhiteSpace(b64)) continue;
                 string contentType = item["contentType"]?.Value<string>() ?? item["$content-type"]?.Value<string>() ?? "image/png";
-                if (!contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) continue;
+                bool isExplicitImage = contentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase);
+                bool isOctetStream = contentType.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase);
+                if (!isExplicitImage && !isOctetStream) continue;
 
                 try
                 {
@@ -412,9 +415,15 @@ namespace AnnaHub.Core.Adapters.Teams
                     byte[] bytes = Convert.FromBase64String(rawB64);
                     if (bytes.Length == 0) continue;
 
+                    string? sniffedMime = SniffImageMimeType(bytes);
+                    if (!isExplicitImage && sniffedMime == null) continue;
+                    if (sniffedMime != null) contentType = sniffedMime;
+
                     string ext = contentType.Contains("jpeg", StringComparison.OrdinalIgnoreCase) || contentType.Contains("jpg", StringComparison.OrdinalIgnoreCase)
                         ? ".jpg"
-                        : (contentType.Contains("gif", StringComparison.OrdinalIgnoreCase) ? ".gif" : ".png");
+                        : (contentType.Contains("gif", StringComparison.OrdinalIgnoreCase)
+                            ? ".gif"
+                            : (contentType.Contains("webp", StringComparison.OrdinalIgnoreCase) ? ".webp" : ".png"));
                     await using var ms = new MemoryStream(bytes);
                     var (_, url) = await proxy.SaveUploadAsync(ms, $"teams_{rawMid}{ext}", contentType, ct, persistent: false).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(url))
@@ -429,6 +438,36 @@ namespace AnnaHub.Core.Adapters.Teams
             }
 
             return result;
+        }
+
+        private static readonly Regex ImageAttachmentPlaceholderRegex = new(
+            @"\s*\[attachment:\s*[^\]]+?\.(?:png|jpe?g|gif|webp|bmp)\]",
+            RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+        private static string StripLoadedImagePlaceholders(string text, int loadedImageCount)
+        {
+            if (loadedImageCount <= 0 || string.IsNullOrWhiteSpace(text)) return text;
+            string trimmed = text.Trim();
+            if (string.Equals(trimmed, "[image]", StringComparison.OrdinalIgnoreCase)) return string.Empty;
+            string cleaned = ImageAttachmentPlaceholderRegex.Replace(text, string.Empty).Trim();
+            if (string.Equals(cleaned, "[image]", StringComparison.OrdinalIgnoreCase)) return string.Empty;
+            return cleaned;
+        }
+
+        private static string? SniffImageMimeType(byte[] bytes)
+        {
+            if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                return "image/png";
+            if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                return "image/jpeg";
+            if (bytes.Length >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38)
+                return "image/gif";
+            if (bytes.Length >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+                && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+                return "image/webp";
+            if (bytes.Length >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D)
+                return "image/bmp";
+            return null;
         }
 
         public static JObject BuildGraphBody(IReadOnlyList<HubSegmentDto> segments)
@@ -621,7 +660,7 @@ namespace AnnaHub.Core.Adapters.Teams
 
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+                    await Task.Delay(_useRclone ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(2), ct).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -791,10 +830,7 @@ namespace AnnaHub.Core.Adapters.Teams
                         var segments = new List<HubSegmentDto>();
                         var imageSegments = await ExtractHostedContentImagesAsync(mo["hostedContents"] as JArray, rawMid, ct).ConfigureAwait(false);
                         string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
-                        if (imageSegments.Count > 0 && string.Equals(text.Trim(), "[image]", StringComparison.OrdinalIgnoreCase))
-                        {
-                            text = string.Empty;
-                        }
+                        text = StripLoadedImagePlaceholders(text, imageSegments.Count);
                         if (!string.IsNullOrWhiteSpace(text))
                         {
                             segments.Add(new HubSegmentDto { Type = "text", Text = text });
@@ -1331,24 +1367,75 @@ namespace AnnaHub.Core.Adapters.Teams
 
         private async Task PollInboxLoopAsync(CancellationToken ct)
         {
-            while (!ct.IsCancellationRequested)
+            using var wakeSignal = new SemaphoreSlim(0, 1);
+            FileSystemWatcher? watcher = null;
+            if (!_useRclone)
             {
                 try
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
-                    if (_initialized)
+                    string inboxDir = Path.Combine(_bridgeRoot, "inbox");
+                    Directory.CreateDirectory(inboxDir);
+                    watcher = new FileSystemWatcher(inboxDir, "*.json")
                     {
-                        await PollInboxAsync(ct).ConfigureAwait(false);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
+                        NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                        EnableRaisingEvents = true
+                    };
+                    FileSystemEventHandler onFs = (_, _) =>
+                    {
+                        try { if (wakeSignal.CurrentCount == 0) wakeSignal.Release(); } catch { }
+                    };
+                    RenamedEventHandler onRenamed = (_, _) =>
+                    {
+                        try { if (wakeSignal.CurrentCount == 0) wakeSignal.Release(); } catch { }
+                    };
+                    watcher.Created += onFs;
+                    watcher.Changed += onFs;
+                    watcher.Renamed += onRenamed;
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[Teams] inbox poll warning: {ex.Message}");
+                    Console.WriteLine($"[Teams] inbox FileSystemWatcher unavailable, using 1s poll: {ex.Message}");
                 }
+            }
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (_useRclone)
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            bool signaled = await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
+                            if (signaled)
+                            {
+                                // Brief settle window so SFTP / local writers finish flushing before read.
+                                await Task.Delay(80, ct).ConfigureAwait(false);
+                            }
+                        }
+
+                        if (_initialized)
+                        {
+                            await PollInboxAsync(ct).ConfigureAwait(false);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine($"[Teams] inbox poll warning: {ex.Message}");
+                    }
+                }
+            }
+            finally
+            {
+                watcher?.Dispose();
             }
         }
 
@@ -1363,10 +1450,28 @@ namespace AnnaHub.Core.Adapters.Teams
                 foreach (var fname in files.Keys.OrderBy(k => k, StringComparer.Ordinal))
                 {
                     if (!fname.EndsWith(".json", StringComparison.OrdinalIgnoreCase)) continue;
-                    string? raw = await ReadBridgeTextAsync($"inbox/{fname}", ct).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(raw))
+                    lock (_pendingInboxDeletes)
                     {
-                        var tok = DecodeBomJson(raw);
+                        if (_pendingInboxDeletes.Contains(fname)) continue;
+                    }
+                    string? raw = await ReadBridgeTextAsync($"inbox/{fname}", ct).ConfigureAwait(false);
+                    if (string.IsNullOrWhiteSpace(raw))
+                    {
+                        // Skip empty/in-flight files (e.g., SFTP upload still writing) without deleting.
+                        continue;
+                    }
+
+                    JToken tok;
+                    try
+                    {
+                        tok = DecodeBomJson(raw);
+                    }
+                    catch
+                    {
+                        // Incomplete JSON while writer is flushing; retry on next tick.
+                        continue;
+                    }
+                    {
                         var items = new List<JObject>();
                         if (tok is JObject obj)
                         {
@@ -1403,10 +1508,7 @@ namespace AnnaHub.Core.Adapters.Teams
                             var segments = new List<HubSegmentDto>();
                             var imageSegments = await ExtractHostedContentImagesAsync(mo["hostedContents"] as JArray, rawMid, ct).ConfigureAwait(false);
                             string text = ExtractTeamsText(bodyHtml, mo["attachments"] as JArray);
-                            if (imageSegments.Count > 0 && string.Equals(text.Trim(), "[image]", StringComparison.OrdinalIgnoreCase))
-                            {
-                                text = string.Empty;
-                            }
+                            text = StripLoadedImagePlaceholders(text, imageSegments.Count);
                             if (!string.IsNullOrWhiteSpace(text)) segments.Add(new HubSegmentDto { Type = "text", Text = text });
                             if (imageSegments.Count > 0) segments.AddRange(imageSegments);
                             if (segments.Count == 0 || ShouldSkipTeamsSystemMessage(mo, bodyHtml, segments))
@@ -1494,7 +1596,35 @@ namespace AnnaHub.Core.Adapters.Teams
                         }
                     }
 
-                    await DeleteBridgeFileAsync("inbox", fname, ct).ConfigureAwait(false);
+                    if (!_useRclone)
+                    {
+                        bool scheduled = false;
+                        lock (_pendingInboxDeletes)
+                        {
+                            scheduled = _pendingInboxDeletes.Add(fname);
+                        }
+                        if (scheduled)
+                        {
+                            string delName = fname;
+                            _ = Task.Run(async () =>
+                            {
+                                try
+                                {
+                                    await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
+                                    await DeleteBridgeFileAsync("inbox", delName, ct).ConfigureAwait(false);
+                                }
+                                catch { }
+                                finally
+                                {
+                                    lock (_pendingInboxDeletes) { _pendingInboxDeletes.Remove(delName); }
+                                }
+                            }, ct);
+                        }
+                    }
+                    else
+                    {
+                        await DeleteBridgeFileAsync("inbox", fname, ct).ConfigureAwait(false);
+                    }
                 }
             }
             finally

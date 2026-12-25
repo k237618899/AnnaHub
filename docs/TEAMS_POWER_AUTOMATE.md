@@ -8,10 +8,11 @@
 
 ## 直接匯入模板（已去識別化）
 
-倉庫已內附 6 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
+倉庫已內附 7 條實機驗證通過的 Power Automate 匯出包（已移除個人信箱、租戶 ID、OneDrive `folderId` 與測試對話 ID），可直接至 Power Automate **`我的流 → 导入 → 导入包（旧版）`** 匯入並重新綁定連接器即可使用：
 
 | 用途 | 模板檔案 | 建議設定／注意事項 |
 |---|---|---|
+| **SFTP 直傳即時收訊**（免 OneDrive 延遲・最快） | [power-automate/teams-fetch-sftp-realtime.zip](power-automate/teams-fetch-sftp-realtime.zip) | 使用免費標準 **`SFTP - SSH`** 連接器直傳 `/AnnaTeamsBridge/inbox/`（先文字、後補圖），徹底繞開 OneDrive 20–30 秒推送延遲 |
 | **即時抓取單條訊息＋圖片**（`inbox/` 極速推薦） | [power-automate/teams-fetch-inbox-realtime.zip](power-automate/teams-fetch-inbox-realtime.zip) | 僅拉取新增的單條訊息與本條 `hostedContents` 圖片寫入 `/AnnaTeamsBridge/inbox/`（純文字僅 ~1 KB，讀完自動刪），大幅降低延遲 |
 | **即時抓取訊息**（事件驅動） | [power-automate/teams-fetch-realtime.zip](power-automate/teams-fetch-realtime.zip) | 使用 `在添加新的聊天消息时` 觸發；`应用到每一个` 已設並行度 `1` |
 | **定時抓取＋內嵌圖片**（補漏） | [power-automate/teams-fetch-scheduled.zip](power-automate/teams-fetch-scheduled.zip) | 預設每 90 分鐘跑一次並抓 `hostedContents/{id}/$value`；模板已補齊兩層 `Foreach` **並行度 = `1`** 防止變數競爭 |
@@ -244,6 +245,33 @@ $body = @{
 
 Invoke-RestMethod -Uri $url -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body))
 ```
+
+---
+
+## 步驟三（極速直連方案）：使用 `SFTP - SSH` Docker 容器直傳（零 OneDrive 延遲、免 Premium）
+
+Power Automate 的 **`SFTP - SSH`** 屬於免費標準連接器（Standard，單檔上限 50 MB、全程 SSH 加密）。搭配 `docker-compose.yml` 內建的 `sftp` Profile 與 `TeamsHubAdapter` 本地 `FileSystemWatcher` 毫秒級監聽，可徹底省去 OneDrive 雲端推送那 20–30 秒延遲：
+
+1. **在 `.env` 設定 SFTP 密碼**（務必使用強密碼）：
+   ```env
+   SFTP_BRIDGE_PASS=change-me-strong-sftp-password
+   SFTP_BRIDGE_PORT=2222
+   # 若部署在公網 VPS，設為 0.0.0.0；若部署在內網 MiniPC 透過反向隧道轉發，保持預設 127.0.0.1 即可
+   SFTP_BRIDGE_BIND=127.0.0.1
+   ```
+2. **啟動 SFTP 容器與 AnnaHub**：
+   ```bash
+   docker compose --profile sftp up -d --build
+   ```
+3. **（僅內網 MiniPC 需要）透過公網 VPS 暴露 SFTP 埠**：
+   - 在公網 VPS（需於 `/etc/ssh/sshd_config` 開啟 `GatewayPorts clientspecified` 並放行安全群組 TCP `2222`）建立反向隧道：
+     ```bash
+     ssh -N -o ServerAliveInterval=30 -R 0.0.0.0:2222:127.0.0.1:2222 <你的VPS別名>
+     ```
+4. **匯入 Power Automate SFTP 模板**：
+   - 匯入 [power-automate/teams-fetch-sftp-realtime.zip](power-automate/teams-fetch-sftp-realtime.zip)，建立 `SFTP - SSH` 連線（主機填公網 IP、埠 `2222`、使用者 `annahub`、密碼為 `SFTP_BRIDGE_PASS`、停用主機指紋驗證或填入伺服器 SSH 指紋）。
+5. **在 AnnaHub `/setup/` 啟用**：
+   - **Teams → Edit** → `Bridge Storage Mode` 選擇 **`SFTP Docker (Fastest / No OneDrive)`**（自動對應 `/bridge/sftp/AnnaTeamsBridge`）→ 搭配 **Webhook (Fast)** 發送模式儲存啟動即可。
 
 ---
 
