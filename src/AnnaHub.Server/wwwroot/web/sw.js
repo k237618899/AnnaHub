@@ -1,4 +1,4 @@
-const CACHE_NAME = 'annanext-web-v19';
+const CACHE_NAME = 'annanext-web-v20';
 const SHELL_ASSETS = [
   '/web/',
   '/web/index.html',

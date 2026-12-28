@@ -24,6 +24,7 @@ namespace AnnaHub.Tests
                 => Task.FromResult(new HubPageResult<HubChatDto> { Items = new List<HubChatDto>(), NextCursor = null, HasMore = false });
             public Task<bool> SetChatFlagsAsync(string platform, string chatId, bool? isPinned, bool? isMuted, CancellationToken ct = default) => Task.FromResult(true);
             public Task<bool> MarkChatReadAsync(string platform, string chatId, CancellationToken ct = default) => Task.FromResult(true);
+            public Task<int?> IncrementChatUnreadAsync(string platform, string chatId, CancellationToken ct = default) => Task.FromResult<int?>(1);
             public Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default)
                 => Task.FromResult(new UpsertMessageOutcome(true, false, message));
             public Task<bool> ReplaceMessageIdAsync(string platform, string chatId, string oldMessageId, string newMessageId, long? newTimestamp = null, CancellationToken ct = default)

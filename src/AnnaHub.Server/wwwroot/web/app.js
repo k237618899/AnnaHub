@@ -920,10 +920,10 @@
     }
 
     const chat = state.chats.get(chatId);
-    if (chat && chat.unread_count > 0) {
+    if (chat) {
       chat.unread_count = 0;
-      client.call('chats.mark_read', plat, { chat_id: chatId }).catch(() => {});
     }
+    client.call('chats.mark_read', plat, { chat_id: chatId }).catch(() => {});
 
     el.workspace.classList.add('chat-open');
     el.appShell.classList.add('chat-open');
@@ -1573,6 +1573,24 @@
         }
       }
       if (state.activeChatId === data.chat_id && targetMsg) appendOrUpdateMessageRow(targetMsg, false);
+      return;
+    }
+
+    if (name === 'chat.read' && data.chat_id) {
+      const existing = state.chats.get(data.chat_id);
+      if (existing && (existing.unread_count || 0) !== 0) {
+        existing.unread_count = 0;
+        scheduleRenderSidebar();
+      }
+      return;
+    }
+
+    if (name === 'message.read' && data.chat_id && data.still_unread_count === 0) {
+      const existing = state.chats.get(data.chat_id);
+      if (existing && (existing.unread_count || 0) !== 0) {
+        existing.unread_count = 0;
+        scheduleRenderSidebar();
+      }
       return;
     }
 

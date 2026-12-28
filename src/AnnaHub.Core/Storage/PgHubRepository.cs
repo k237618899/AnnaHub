@@ -383,6 +383,27 @@ namespace AnnaHub.Core.Storage
             return affected > 0;
         }
 
+        public async Task<int?> IncrementChatUnreadAsync(string platform, string chatId, CancellationToken ct = default)
+        {
+            string chatKey = BuildChatKey(platform, chatId);
+            long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+            const string sql = """
+                UPDATE hub_chats
+                SET unread_count = unread_count + 1,
+                    updated_at_ms = @updated_at_ms
+                WHERE chat_key = @chat_key
+                RETURNING unread_count;
+                """;
+
+            await using var cmd = _dataSource.CreateCommand(sql);
+            cmd.Parameters.AddWithValue("chat_key", chatKey);
+            cmd.Parameters.AddWithValue("updated_at_ms", nowMs);
+
+            object? result = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+            return result is int count ? count : (result is long l ? (int)l : null);
+        }
+
         public async Task<bool> ReplaceMessageIdAsync(
             string platform,
             string chatId,

@@ -220,6 +220,19 @@ namespace AnnaHub.Core.Hub
                 await adapter.MarkReadAsync(chatId, ct).ConfigureAwait(false);
             }
 
+            await BroadcastEventAsync(new HubEvent
+            {
+                Event = "chat.read",
+                Platform = plat,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                Data = new JObject
+                {
+                    ["platform"] = plat,
+                    ["chat_id"] = chatId,
+                    ["unread_count"] = 0
+                }
+            }, ct).ConfigureAwait(false);
+
             return OkResponse(id, new JObject { ["ok"] = true });
         }
 
@@ -694,6 +707,7 @@ namespace AnnaHub.Core.Hub
                     }
                     if (!isUpdate && !isHistory && outcome.Inserted && !msg.IsOutgoing)
                     {
+                        await _repository.IncrementChatUnreadAsync(msg.Platform, msg.ChatId, ct).ConfigureAwait(false);
                         IncomingMessagePersisted?.Invoke(msg);
                     }
                 }
@@ -732,6 +746,26 @@ namespace AnnaHub.Core.Hub
                     await _repository.UpsertGroupsAsync(e.Platform, groups, ct).ConfigureAwait(false);
                 }
                 return;
+            }
+            else if (e.Event == "message.read" && e.Data is JObject readData)
+            {
+                string? readChatId = readData.Value<string>("chat_id");
+                int? stillUnread = readData.Value<int?>("still_unread_count");
+                if (!string.IsNullOrEmpty(readChatId) && stillUnread.HasValue && stillUnread.Value == 0)
+                {
+                    await BroadcastEventAsync(new HubEvent
+                    {
+                        Event = "chat.read",
+                        Platform = e.Platform,
+                        Timestamp = ts,
+                        Data = new JObject
+                        {
+                            ["platform"] = e.Platform,
+                            ["chat_id"] = readChatId,
+                            ["unread_count"] = 0
+                        }
+                    }, ct).ConfigureAwait(false);
+                }
             }
 
             await BroadcastEventAsync(new HubEvent

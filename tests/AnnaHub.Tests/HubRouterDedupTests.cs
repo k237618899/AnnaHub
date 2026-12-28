@@ -494,6 +494,96 @@ namespace AnnaHub.Tests
                 Segments = new List<HubSegmentDto> { new() { Type = "text", Text = "cached" } }
             };
 
+        [Fact]
+        public async Task MarkRead_ResetsUnreadAndBroadcastsChatRead()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter(HubPlatforms.Qq);
+            router.RegisterAdapter(adapter);
+
+            var events = new List<HubEvent>();
+            router.RegisterClient((e, _) => { events.Add(e); return Task.CompletedTask; });
+
+            var req = new HubRequest
+            {
+                Id = "mr-1",
+                Action = "chats.mark_read",
+                Platform = HubPlatforms.Qq,
+                Params = new JObject { ["chat_id"] = "qq:group:123" }
+            };
+            repo.UnreadCounts["qq:qq:group:123"] = 5;
+
+            var resp = await router.HandleClientRpcAsync(req);
+            Assert.True(resp.Ok);
+            Assert.Equal(0, repo.UnreadCounts["qq:qq:group:123"]);
+            var evt = Assert.Single(events, e => e.Event == "chat.read");
+            Assert.Equal("qq:group:123", evt.Data?["chat_id"]?.Value<string>());
+            Assert.Equal(0, evt.Data?["unread_count"]?.Value<int>());
+        }
+
+        [Fact]
+        public async Task LiveIncomingMessage_IncrementsUnread_OutgoingAndHistoryDoNot()
+        {
+            var repo = new InMemoryHubRepository();
+            var router = new HubRouterService(repo);
+            var adapter = new FakePlatformAdapter(HubPlatforms.Qq);
+            router.RegisterAdapter(adapter);
+            router.RegisterClient((_, _) => Task.CompletedTask);
+
+            var baseMsg = new HubMessageDto
+            {
+                Platform = HubPlatforms.Qq,
+                ChatId = "qq:group:777",
+                MessageId = "m1",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                IsOutgoing = false,
+                Segments = new List<HubSegmentDto> { new HubSegmentDto { Type = "text", Text = "hi" } }
+            };
+
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Qq,
+                Event = "message.created",
+                Data = JObject.FromObject(baseMsg)
+            });
+            Assert.Equal(1, repo.UnreadCounts["qq:qq:group:777"]);
+
+            var outMsg = new HubMessageDto
+            {
+                Platform = HubPlatforms.Qq,
+                ChatId = "qq:group:777",
+                MessageId = "m2",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                IsOutgoing = true,
+                Segments = new List<HubSegmentDto> { new HubSegmentDto { Type = "text", Text = "self" } }
+            };
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Qq,
+                Event = "message.created",
+                Data = JObject.FromObject(outMsg)
+            });
+            Assert.Equal(1, repo.UnreadCounts["qq:qq:group:777"]);
+
+            var histMsg = new HubMessageDto
+            {
+                Platform = HubPlatforms.Qq,
+                ChatId = "qq:group:777",
+                MessageId = "m3",
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                IsOutgoing = false,
+                Segments = new List<HubSegmentDto> { new HubSegmentDto { Type = "text", Text = "old" } }
+            };
+            await router.HandleAdapterEventAsync(new HubAdapterEvent
+            {
+                Platform = HubPlatforms.Qq,
+                Event = "message.synced",
+                Data = JObject.FromObject(histMsg)
+            });
+            Assert.Equal(1, repo.UnreadCounts["qq:qq:group:777"]);
+        }
+
         private sealed class FakePlatformAdapter : IPlatformAdapter
         {
             public FakePlatformAdapter(string platform = HubPlatforms.Teams)
@@ -514,6 +604,7 @@ namespace AnnaHub.Tests
             public string? LastResolvedResourceId { get; private set; }
 
             public event EventHandler<HubAdapterEvent>? EventReceived;
+            public void RaiseEvent(HubAdapterEvent evt) => EventReceived?.Invoke(this, evt);
 
             public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
             public Task StopAsync(CancellationToken ct = default) => Task.CompletedTask;
@@ -554,8 +645,19 @@ namespace AnnaHub.Tests
                 => Task.FromResult(new HubPageResult<HubChatDto> { Items = new List<HubChatDto>() });
             public Task<bool> SetChatFlagsAsync(string platform, string chatId, bool? isPinned, bool? isMuted, CancellationToken ct = default)
                 => Task.FromResult(true);
+            public Dictionary<string, int> UnreadCounts { get; } = new(StringComparer.Ordinal);
             public Task<bool> MarkChatReadAsync(string platform, string chatId, CancellationToken ct = default)
-                => Task.FromResult(true);
+            {
+                UnreadCounts[$"{platform}:{chatId}"] = 0;
+                return Task.FromResult(true);
+            }
+            public Task<int?> IncrementChatUnreadAsync(string platform, string chatId, CancellationToken ct = default)
+            {
+                string key = $"{platform}:{chatId}";
+                int next = UnreadCounts.TryGetValue(key, out int cur) ? cur + 1 : 1;
+                UnreadCounts[key] = next;
+                return Task.FromResult<int?>(next);
+            }
 
             public Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default)
             {

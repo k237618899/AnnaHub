@@ -131,7 +131,7 @@ AnnaHub/
 ├── adapters/
 │   └── wa-adapter/             # Go + whatsmeow WhatsApp Sidecar
 ├── tests/
-│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 62 項全數通過，涵蓋媒體安全、路由去重、Teams 附件、Telegram 與合約序列化）
+│   └── AnnaHub.Tests/          # xUnit 單元測試（目前 64 項全數通過，涵蓋媒體安全、路由去重、已讀同步、Teams 附件、Telegram 與合約序列化）
 └── docker-compose.yml          # PostgreSQL 19 + AnnaHub + WhatsApp profile
 ```
 

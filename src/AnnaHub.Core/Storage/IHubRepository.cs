@@ -37,6 +37,7 @@ namespace AnnaHub.Core.Storage
         Task<HubPageResult<HubChatDto>> ListChatsAsync(string? platform, string? cursor, int limit, CancellationToken ct = default);
         Task<bool> SetChatFlagsAsync(string platform, string chatId, bool? isPinned, bool? isMuted, CancellationToken ct = default);
         Task<bool> MarkChatReadAsync(string platform, string chatId, CancellationToken ct = default);
+        Task<int?> IncrementChatUnreadAsync(string platform, string chatId, CancellationToken ct = default);
 
         Task<UpsertMessageOutcome> UpsertMessageAsync(HubMessageDto message, CancellationToken ct = default);
         Task<bool> ReplaceMessageIdAsync(string platform, string chatId, string oldMessageId, string newMessageId, long? newTimestamp = null, CancellationToken ct = default);

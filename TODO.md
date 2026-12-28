@@ -1,5 +1,13 @@
 # AnnaHub TODO & 開發路線圖
 
+## 已完成里程碑 (`v0.5.3` — 2026-12-28)
+
+- [x] **多端未讀計數與已讀狀態即時同步**：
+  - [x] `IHubRepository` / `PgHubRepository` 新增 `IncrementChatUnreadAsync`，於非歷史、新插入且非外發的 `message.created` 時原子遞增 `hub_chats.unread_count`。
+  - [x] `HubRouterService.HandleChatMarkReadAsync`（及 Telegram `message.read` 且 `still_unread_count == 0`）廣播 `chat.read` 事件（`{ platform, chat_id, unread_count: 0 }`）。
+  - [x] Web PWA（`sw.js` `annanext-web-v20`）：處理 `chat.read` / `message.read` 即時清零未讀徽章，並於開啟聊天室時主動呼叫 `chats.mark_read`。
+  - [x] `AnnaHub.Tests`：**64/64** 全數通過。
+
 ## 已完成里程碑 (`v0.5.2` — 2026-12-25)
 
 - [x] **Teams 雙向非圖片附件與下載檔名還原**：
